@@ -18,10 +18,16 @@ const LISTS = {
   7: ["EUR/AUD", "GBP/AUD", "USD/SGD", "USD/IDR"],
 };
 
+const GEMINI_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+  "gemini-1.5-flash",
+];
+
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") {
-      return new Response("kori-signal-bot active", { status: 200 });
+      return new Response("Kori-signal-bot active", { status: 200 });
     }
 
     if (env.WEBHOOK_SECRET) {
@@ -54,7 +60,11 @@ export default {
       const lines = Object.entries(LIST_LABELS).map(
         ([k, v]) => `${k}. ${v} (${(LISTS[k] || []).join(", ")})`
       );
-      await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, `Daftar Kategori:\n${lines.join("\n")}`);
+      await sendTelegram(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        `Daftar Kategori:\n${lines.join("\n")}`
+      );
       return new Response("OK", { status: 200 });
     }
 
@@ -64,7 +74,7 @@ export default {
       const symbols = (LISTS[cat] || LISTS[1]).slice(0, 9);
 
       const quotes = await fetchTwelveDataQuotes(symbols, env.TWELVEDATA_API_KEY);
-      const summary = await analyzeWithGemini(cat, quotes, env.GEMINI_API_KEY);
+      const summary = await analyzeWithGemini(cat, quotes, env.GEMINI_API_KEY, env);
 
       await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, summary);
       return new Response("OK", { status: 200 });
@@ -91,7 +101,9 @@ async function fetchTwelveDataQuotes(symbols, apiKey) {
 
   const data = await res.json();
   if (data.symbol) {
-    return [`${data.symbol}: ${data.close ?? data.price ?? "-"} (${data.percent_change ?? 0}%)`];
+    return [
+      `${data.symbol}: ${data.close ?? data.price ?? "-"} (${data.percent_change ?? 0}%)`,
+    ];
   }
 
   return symbols.map((sym) => {
@@ -101,11 +113,13 @@ async function fetchTwelveDataQuotes(symbols, apiKey) {
   });
 }
 
-async function analyzeWithGemini(category, quotes, apiKey) {
+async function analyzeWithGemini(category, quotes, apiKey, env = {}) {
   const label = LIST_LABELS[category] || "Utama";
   const header = `Analisis Kategori ${category} - ${label}\n${quotes.join("\n")}`;
 
-  if (!apiKey) return `${header}\n\nCatatan: GEMINI_API_KEY belum diisi.`;
+  if (!apiKey) {
+    return `${header}\n\nCatatan: GEMINI_API_KEY belum diisi.`;
+  }
 
   const prompt = [
     "Buat ringkasan analisis teknikal singkat dalam bahasa Indonesia untuk data berikut.",
@@ -113,25 +127,49 @@ async function analyzeWithGemini(category, quotes, apiKey) {
     header,
   ].join("\n\n");
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-    }),
-  });
+  const models = env.GEMINI_MODEL
+    ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
+    : GEMINI_MODELS;
 
-  if (!res.ok) {
-    return `${header}\n\nGemini gagal merespons (${res.status}).`;
+  let lastStatus = null;
+  let lastDetail = "";
+
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+      }),
+    });
+
+    if (res.ok) {
+      const json = await res.json();
+      const aiText =
+        json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
+        "Tidak ada ringkasan AI.";
+      return `${header}\n\n${aiText}`;
+    }
+
+    lastStatus = res.status;
+    try {
+      const errJson = await res.json();
+      lastDetail = errJson?.error?.message || "";
+    } catch {
+      lastDetail = "";
+    }
+
+    if (res.status !== 404) {
+      break;
+    }
   }
 
-  const json = await res.json();
-  const aiText =
-    json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
-    "Tidak ada ringkasan AI.";
-
-  return `${header}\n\n${aiText}`;
+  const suffix = lastDetail ? ` (${lastDetail.slice(0, 120)})` : "";
+  return `${header}\n\nGemini gagal merespons (${lastStatus})${suffix}.`;
 }
 
 async function sendTelegram(token, chatId, text) {
