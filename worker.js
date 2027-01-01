@@ -137,7 +137,14 @@ function normalizeSymbol(raw) {
 function decimalsForSymbol(symbol, refPrice) {
   if (symbol.includes("JPY") || symbol.includes("IDR")) return 2;
   if (symbol.startsWith("XAU") || symbol.startsWith("XAG")) return 2;
-  if (symbol.startsWith("BTC") || symbol.startsWith("ETH") || symbol.startsWith("SOL") || symbol.startsWith("BNB")) return 2;
+  if (
+    symbol.startsWith("BTC") ||
+    symbol.startsWith("ETH") ||
+    symbol.startsWith("SOL") ||
+    symbol.startsWith("BNB")
+  ) {
+    return 2;
+  }
   if (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) return 2;
   if (typeof refPrice === "number" && refPrice >= 100) return 2;
   return 5;
@@ -194,7 +201,11 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey) {
           Number.isFinite(c.close)
       );
 
-    return { ok: candles.length > 0, error: candles.length ? null : "OHLC tidak valid", candles };
+    return {
+      ok: candles.length > 0,
+      error: candles.length ? null : "OHLC tidak valid",
+      candles,
+    };
   } catch (err) {
     return { ok: false, error: err?.message || "Network error", candles: [] };
   }
@@ -231,10 +242,16 @@ function extractSwings(candles) {
   const highs = [];
   const lows = [];
   for (let i = 1; i < candles.length - 1; i++) {
-    if (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high) {
+    if (
+      candles[i].high >= candles[i - 1].high &&
+      candles[i].high >= candles[i + 1].high
+    ) {
       highs.push(candles[i].high);
     }
-    if (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low) {
+    if (
+      candles[i].low <= candles[i - 1].low &&
+      candles[i].low <= candles[i + 1].low
+    ) {
       lows.push(candles[i].low);
     }
   }
@@ -290,7 +307,8 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
 
   const lastH1 = h1.candles[h1.candles.length - 1];
   const lastH4 = h4.candles[h4.candles.length - 1];
-  const referencePrice = lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
+  const referencePrice =
+    lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
 
   return {
     symbol,
@@ -310,15 +328,12 @@ function computeDeterministicDraft(symbol, category, marketData) {
   const h4Candles = marketData.h4?.candles || [];
   const h1Candles = marketData.h1?.candles || [];
 
-  const lastH1 = h1Candles[h1Candles.length - 1];
-  const prevH1 = h1Candles.length > 1 ? h1Candles[h1Candles.length - 2] : lastH1;
   const price = marketData.referencePrice;
   const decimals = decimalsForSymbol(symbol, price);
 
   const atr1h = calcATR(h1Candles, 14);
   const ema4hFast = calcEMA(h4Candles.map((c) => c.close), 8);
   const ema4hSlow = calcEMA(h4Candles.map((c) => c.close), 20);
-  const ema1hFast = calcEMA(h1Candles.map((c) => c.close), 9);
 
   const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
   const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
@@ -340,87 +355,126 @@ function computeDeterministicDraft(symbol, category, marketData) {
 
   const fallbackAtr = atr1h && atr1h > 0 ? atr1h : price * 0.005;
 
-  // Syarat 1 & 2: Retest S/R + jarak ke zona retest <= 1.0 * ATR 1H + konfirmasi candle 1H
-  const distToSupport = Math.abs(price - supportZone);
-  const distToResistance = Math.abs(resistanceZone - price);
-  const retestTolerance = fallbackAtr * 1.0;
+  // Batas jarak pending limit agar realistis terjemput (<= 2.5x ATR 1H)
+  const maxLimitDistance = fallbackAtr * 2.5;
+  const distToSupport = price - supportZone;
+  const distToResistance = resistanceZone - price;
 
-  const h1BullishRejection =
-    lastH1 && lastH1.close >= lastH1.open && (prevH1 ? prevH1.low <= supportZone + retestTolerance : true);
-  const h1BearishRejection =
-    lastH1 && lastH1.close <= lastH1.open && (prevH1 ? prevH1.high >= resistanceZone - retestTolerance : true);
+  const canBuyLimit =
+    bias4H !== "Bearish" &&
+    distToSupport > 0 &&
+    distToSupport <= maxLimitDistance;
+
+  const canSellLimit =
+    bias4H !== "Bullish" &&
+    distToResistance > 0 &&
+    distToResistance <= maxLimitDistance;
 
   let signal = "WAIT";
+  let orderType = "NONE";
   let entry = null;
   let sl = null;
   let tp1 = null;
   let tp2 = null;
   let rr = null;
-  let ruleReason = "Belum ada retest S/R valid yang memenuhi syarat keras.";
+  let ruleReason =
+    "Tidak ada setup limit order yang memenuhi syarat jarak S/R dan bias 4H.";
 
-  const canBuy =
-    bias4H !== "Bearish" &&
-    distToSupport <= retestTolerance &&
-    h1BullishRejection &&
-    (ema1hFast === null || price >= supportZone - fallbackAtr * 0.25);
-
-  const canSell =
-    bias4H !== "Bullish" &&
-    distToResistance <= retestTolerance &&
-    h1BearishRejection &&
-    (ema1hFast === null || price <= resistanceZone + fallbackAtr * 0.25);
-
-  if (canBuy) {
-    const candidateEntry = Number(((price + supportZone) / 2).toFixed(decimals));
-    const candidateSl = Number((supportZone - fallbackAtr * 0.5).toFixed(decimals));
+  if (canBuyLimit) {
+    const candidateEntry = Number(
+      (supportZone + fallbackAtr * 0.15).toFixed(decimals)
+    );
+    const candidateSl = Number(
+      (supportZone - fallbackAtr * 0.5).toFixed(decimals)
+    );
     const risk = candidateEntry - candidateSl;
     const candidateTp1 = Number(
-      Math.max(candidateEntry + risk * 1.5, resistanceZone > candidateEntry ? resistanceZone : candidateEntry + risk * 1.5).toFixed(decimals)
+      Math.max(
+        candidateEntry + risk * 1.5,
+        resistanceZone > candidateEntry
+          ? resistanceZone
+          : candidateEntry + risk * 1.5
+      ).toFixed(decimals)
     );
-    const candidateTp2 = Number((candidateEntry + risk * 2.5).toFixed(decimals));
+    const candidateTp2 = Number(
+      (candidateEntry + risk * 2.5).toFixed(decimals)
+    );
     const calcRr = risk > 0 ? (candidateTp1 - candidateEntry) / risk : 0;
 
-    // Syarat 3: Urutan level & minimal R:R 1.2
-    if (candidateSl < candidateEntry && candidateEntry < candidateTp1 && candidateTp1 < candidateTp2 && calcRr >= 1.2) {
-      signal = "BUY";
+    if (
+      candidateSl < candidateEntry &&
+      candidateEntry < candidateTp1 &&
+      candidateTp1 < candidateTp2 &&
+      calcRr >= 1.2
+    ) {
+      signal = "BUY LIMIT";
+      orderType = "LIMIT";
       entry = candidateEntry;
       sl = candidateSl;
       tp1 = candidateTp1;
       tp2 = candidateTp2;
       rr = Number(calcRr.toFixed(2));
-      ruleReason = `Retest support valid (jarak ${fmt(distToSupport, decimals)} <= ATR ${fmt(fallbackAtr, decimals)}) dengan konfirmasi 1H.`;
+      ruleReason = `Pending BUY LIMIT di zona retest support (jarak ${fmt(
+        distToSupport,
+        decimals
+      )} <= ${fmt(maxLimitDistance, decimals)}) searah struktur 4H.`;
     } else {
-      ruleReason = "Struktur BUY gagal lolos validasi urutan SL/Entry/TP atau minimal R:R 1.2.";
+      ruleReason =
+        "Setup BUY LIMIT gagal lolos validasi urutan SL/Entry/TP atau minimal R:R 1.2.";
     }
-  } else if (canSell) {
-    const candidateEntry = Number(((price + resistanceZone) / 2).toFixed(decimals));
-    const candidateSl = Number((resistanceZone + fallbackAtr * 0.5).toFixed(decimals));
+  } else if (canSellLimit) {
+    const candidateEntry = Number(
+      (resistanceZone - fallbackAtr * 0.15).toFixed(decimals)
+    );
+    const candidateSl = Number(
+      (resistanceZone + fallbackAtr * 0.5).toFixed(decimals)
+    );
     const risk = candidateSl - candidateEntry;
     const candidateTp1 = Number(
-      Math.min(candidateEntry - risk * 1.5, supportZone < candidateEntry ? supportZone : candidateEntry - risk * 1.5).toFixed(decimals)
+      Math.min(
+        candidateEntry - risk * 1.5,
+        supportZone < candidateEntry
+          ? supportZone
+          : candidateEntry - risk * 1.5
+      ).toFixed(decimals)
     );
-    const candidateTp2 = Number((candidateEntry - risk * 2.5).toFixed(decimals));
+    const candidateTp2 = Number(
+      (candidateEntry - risk * 2.5).toFixed(decimals)
+    );
     const calcRr = risk > 0 ? (candidateEntry - candidateTp1) / risk : 0;
 
-    if (candidateTp2 < candidateTp1 && candidateTp1 < candidateEntry && candidateEntry < candidateSl && calcRr >= 1.2) {
-      signal = "SELL";
+    if (
+      candidateTp2 < candidateTp1 &&
+      candidateTp1 < candidateEntry &&
+      candidateEntry < candidateSl &&
+      calcRr >= 1.2
+    ) {
+      signal = "SELL LIMIT";
+      orderType = "LIMIT";
       entry = candidateEntry;
       sl = candidateSl;
       tp1 = candidateTp1;
       tp2 = candidateTp2;
       rr = Number(calcRr.toFixed(2));
-      ruleReason = `Retest resistance valid (jarak ${fmt(distToResistance, decimals)} <= ATR ${fmt(fallbackAtr, decimals)}) dengan konfirmasi 1H.`;
+      ruleReason = `Pending SELL LIMIT di zona retest resistance (jarak ${fmt(
+        distToResistance,
+        decimals
+      )} <= ${fmt(maxLimitDistance, decimals)}) searah struktur 4H.`;
     } else {
-      ruleReason = "Struktur SELL gagal lolos validasi urutan TP/Entry/SL atau minimal R:R 1.2.";
+      ruleReason =
+        "Setup SELL LIMIT gagal lolos validasi urutan TP/Entry/SL atau minimal R:R 1.2.";
     }
+  } else if (bias4H === "Bearish" && distToSupport > 0 && distToSupport <= maxLimitDistance) {
+    ruleReason =
+      "Harga di atas support namun bias 4H Bearish; menunggu flip S/R atau retest resistance untuk SELL LIMIT.";
+  } else if (bias4H === "Bullish" && distToResistance > 0 && distToResistance <= maxLimitDistance) {
+    ruleReason =
+      "Harga di bawah resistance namun bias 4H Bullish; menunggu breakout & retest support untuk BUY LIMIT.";
   } else {
-    if (bias4H === "Bearish" && distToSupport <= retestTolerance) {
-      ruleReason = "Harga dekat support namun bias 4H Bearish; menunggu flip S/R atau retest resistance.";
-    } else if (bias4H === "Bullish" && distToResistance <= retestTolerance) {
-      ruleReason = "Harga dekat resistance namun bias 4H Bullish; menunggu breakout & retest support.";
-    } else {
-      ruleReason = `Harga berada di luar zona retest S/R (S:${fmt(supportZone, decimals)} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(fallbackAtr, decimals)}).`;
-    }
+    ruleReason = `Jarak ke zona S/R di luar batas limit order (S:${fmt(
+      supportZone,
+      decimals
+    )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(fallbackAtr, decimals)}).`;
   }
 
   return {
@@ -434,6 +488,7 @@ function computeDeterministicDraft(symbol, category, marketData) {
     resistanceZone,
     atr1h: fallbackAtr,
     signal,
+    orderType,
     entry,
     sl,
     tp1,
@@ -446,11 +501,18 @@ function computeDeterministicDraft(symbol, category, marketData) {
 
 function formatDeterministicBody(draft) {
   const d = draft.decimals;
+  const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
   const lines = [
     "1. Bias / Struktur Pasar:",
-    `   • 4H: ${draft.bias4H} | Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
+    `   • 4H: ${draft.bias4H} | Support: ${fmt(
+      draft.supportZone,
+      d
+    )} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(
+      draft.atr1h,
+      d
+    )}`,
     "2. Sinyal:",
-    `   • ${draft.signal} (Risiko per trade: 1.0%)`,
+    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
     "3. Titik Entry, SL, dan TP (Retest S/R):",
   ];
 
@@ -460,7 +522,7 @@ function formatDeterministicBody(draft) {
     lines.push("   • TP1: -");
     lines.push("   • TP2: -");
   } else {
-    lines.push(`   • Entry: ${fmt(draft.entry, d)}`);
+    lines.push(`   • Entry (${draft.signal}): ${fmt(draft.entry, d)}`);
     lines.push(`   • Stop Loss (SL): ${fmt(draft.sl, d)}`);
     lines.push(`   • TP1: ${fmt(draft.tp1, d)}`);
     lines.push(`   • TP2: ${fmt(draft.tp2, d)} (R:R ~${draft.rr})`);
@@ -480,12 +542,20 @@ function validateNarrationAgainstDraft(aiText, draft) {
   if (!aiText) return false;
   const upper = aiText.toUpperCase();
 
-  // Cegah AI membalik arah sinyal
-  if (draft.signal === "BUY" && /\bSELL\b/.test(upper)) return false;
-  if (draft.signal === "SELL" && /\bBUY\b/.test(upper)) return false;
-  if (draft.signal === "WAIT" && (/\bBUY\b/.test(upper) || /\bSELL\b/.test(upper))) return false;
+  if (draft.signal === "BUY LIMIT") {
+    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
+  } else if (draft.signal === "SELL LIMIT") {
+    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
+  } else {
+    if (
+      !upper.includes("WAIT") ||
+      upper.includes("BUY LIMIT") ||
+      upper.includes("SELL LIMIT")
+    ) {
+      return false;
+    }
+  }
 
-  // Pastikan memuat 4 bagian utama
   return (
     aiText.includes("1. Bias") &&
     aiText.includes("2. Sinyal") &&
@@ -507,16 +577,21 @@ async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
     : GEMINI_MODELS;
 
   const d = draft.decimals;
+  const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
   const prompt = [
-    "Tugasmu HANYA menulis narasi singkat untuk draft sinyal deterministik berikut. DILARANG mengubah Sinyal, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
+    "Tugasmu HANYA menulis narasi singkat untuk draft limit order deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
     "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
     "",
     "DRAFT TERKUNCI (READ-ONLY):",
     `Symbol: ${draft.symbol}`,
     `Bias 4H: ${draft.bias4H}`,
     `Harga terakhir: ${fmt(draft.price, d)}`,
-    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
+    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(
+      draft.resistanceZone,
+      d
+    )} | ATR 1H: ${fmt(draft.atr1h, d)}`,
     `Sinyal: ${draft.signal}`,
+    `Order Type: ${orderLabel}`,
     `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`,
     `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
     `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
@@ -527,9 +602,11 @@ async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
     "1. Bias / Struktur Pasar:",
     "   • ...",
     "2. Sinyal:",
-    `   • ${draft.signal} (Risiko per trade: 1.0%)`,
+    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
     "3. Titik Entry, SL, dan TP (Retest S/R):",
-    `   • Entry: ${draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)}`,
+    `   • Entry (${draft.signal === "WAIT" ? "WAIT" : draft.signal}): ${
+      draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)
+    }`,
     `   • Stop Loss (SL): ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
     `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
     `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
@@ -558,7 +635,8 @@ async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
       }
 
       const json = await res.json();
-      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+      const rawText =
+        json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
       const cleanBody = rawText
         .replace(/^📊[^\n]*\n*/i, "")
         .replace(/\*\*/g, "")
