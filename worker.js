@@ -97,7 +97,7 @@ export default {
         await sendTelegram(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
-          `📊 ${targetSymbol} (4H & 1H)\n\nData pasar tidak tersedia (${marketData.error || "cek simbol/API key TwelveData"}). Signal tidak diterbitkan.`
+          `📊 ${targetSymbol} (D1, 4H & 1H)\n\nData pasar tidak tersedia (${marketData.error || "cek simbol/API key TwelveData"}). Signal tidak diterbitkan.`
         );
         return new Response("OK", { status: 200 });
       }
@@ -238,6 +238,53 @@ function calcATR(candles, period = 14) {
   return slice.reduce((a, b) => a + b, 0) / slice.length;
 }
 
+function computeVolatilityRegime(candles, fallbackPrice) {
+  const atrRecent = calcATR(candles, 7);
+  const atrBaseline = calcATR(candles, 21);
+  const atr = atrRecent ?? atrBaseline ?? fallbackPrice * 0.005;
+
+  if (!atrRecent || !atrBaseline || atrBaseline <= 0) {
+    return { regime: "NORMAL", ratio: 1.0, atr };
+  }
+
+  const ratio = atrRecent / atrBaseline;
+  if (ratio < 0.85) return { regime: "LOW", ratio, atr };
+  if (ratio > 1.35) return { regime: "HIGH", ratio, atr };
+  return { regime: "NORMAL", ratio, atr };
+}
+
+function getAssetProfile(category) {
+  if (category === 3) {
+    // Kripto
+    return { distMult: 1.15, entryOffset: 0.2, slOffset: 0.1 };
+  }
+  if (category === 2 || category === 6) {
+    // Komoditas & Indeks
+    return { distMult: 1.08, entryOffset: 0.18, slOffset: 0.05 };
+  }
+  // Forex / Cross
+  return { distMult: 1.0, entryOffset: 0.15, slOffset: 0.0 };
+}
+
+function getAdaptiveParams(category, regime) {
+  const asset = getAssetProfile(category);
+  const base =
+    regime === "LOW"
+      ? { limitMult: 1.8, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3, minRR: 1.2 }
+      : regime === "HIGH"
+        ? { limitMult: 3.2, slBuf: 0.75, tp1Mult: 1.8, tp2Mult: 3.0, minRR: 1.35 }
+        : { limitMult: 2.5, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.6, minRR: 1.25 };
+
+  return {
+    maxLimitMult: Number((base.limitMult * asset.distMult).toFixed(2)),
+    entryBuf: Number((base.slBuf * 0.3 + asset.entryOffset).toFixed(2)),
+    slBuf: Number((base.slBuf + asset.slOffset).toFixed(2)),
+    tp1Mult: base.tp1Mult,
+    tp2Mult: base.tp2Mult,
+    minRR: base.minRR,
+  };
+}
+
 function extractSwings(candles) {
   const highs = [];
   const lows = [];
@@ -265,27 +312,39 @@ function extractSwings(candles) {
   };
 }
 
+function classifyBias(candles, fastPeriod = 8, slowPeriod = 20) {
+  if (!Array.isArray(candles) || candles.length < 2) return "Netral";
+  const fast = calcEMA(candles.map((c) => c.close), fastPeriod);
+  const slow = calcEMA(candles.map((c) => c.close), slowPeriod);
+  if (fast === null || slow === null) return "Netral";
+  if (fast > slow * 1.0005) return "Bullish";
+  if (fast < slow * 0.9995) return "Bearish";
+  return "Netral";
+}
+
 async function fetchMultiTimeframeOHLC(symbol, apiKey) {
   if (!apiKey) {
     return {
       symbol,
       hasValidData: false,
       error: "TWELVEDATA_API_KEY belum diisi",
+      d1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       referencePrice: null,
     };
   }
 
-  const [h4, h1] = await Promise.all([
+  const [d1, h4, h1] = await Promise.all([
+    fetchTimeSeries(symbol, "1day", 30, apiKey),
     fetchTimeSeries(symbol, "4h", 24, apiKey),
-    fetchTimeSeries(symbol, "1h", 30, apiKey),
+    fetchTimeSeries(symbol, "1h", 36, apiKey),
   ]);
 
   let fallbackQuote = null;
   let quoteOk = false;
 
-  if (!h4.ok || !h1.ok) {
+  if (!d1.ok || !h4.ok || !h1.ok) {
     try {
       const qRes = await fetch(
         `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
@@ -307,33 +366,40 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
 
   const lastH1 = h1.candles[h1.candles.length - 1];
   const lastH4 = h4.candles[h4.candles.length - 1];
+  const lastD1 = d1.candles[d1.candles.length - 1];
   const referencePrice =
-    lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
+    lastH1?.close ?? lastH4?.close ?? lastD1?.close ?? fallbackQuote?.price ?? null;
 
   return {
     symbol,
-    hasValidData: h4.ok || h1.ok || quoteOk,
-    error: !(h4.ok || h1.ok || quoteOk)
-      ? [h4.error, h1.error].filter(Boolean).join(" | ")
+    hasValidData: d1.ok || h4.ok || h1.ok || quoteOk,
+    error: !(d1.ok || h4.ok || h1.ok || quoteOk)
+      ? [d1.error, h4.error, h1.error].filter(Boolean).join(" | ")
       : null,
+    d1,
     h4,
     h1,
     referencePrice,
-    usedFallbackQuote: (!h4.ok || !h1.ok) && quoteOk,
+    usedFallbackQuote: (!d1.ok || !h4.ok || !h1.ok) && quoteOk,
   };
 }
 
 function computeDeterministicDraft(symbol, category, marketData) {
   const label = LIST_LABELS[category] || "Utama";
+  const d1Candles = marketData.d1?.candles || [];
   const h4Candles = marketData.h4?.candles || [];
   const h1Candles = marketData.h1?.candles || [];
 
   const price = marketData.referencePrice;
   const decimals = decimalsForSymbol(symbol, price);
 
-  const atr1h = calcATR(h1Candles, 14);
-  const ema4hFast = calcEMA(h4Candles.map((c) => c.close), 8);
-  const ema4hSlow = calcEMA(h4Candles.map((c) => c.close), 20);
+  const vol = computeVolatilityRegime(h1Candles, price);
+  const adaptive = getAdaptiveParams(category, vol.regime);
+  const atr1h = vol.atr;
+
+  const biasD1 = classifyBias(d1Candles, 8, 20);
+  const bias4H = classifyBias(h4Candles, 8, 20);
+  const bias1H = classifyBias(h1Candles, 8, 20);
 
   const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
   const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
@@ -347,28 +413,19 @@ function computeDeterministicDraft(symbol, category, marketData) {
     h4Swings?.lastSwingHigh ?? price
   );
 
-  let bias4H = "Netral";
-  if (ema4hFast !== null && ema4hSlow !== null) {
-    if (ema4hFast > ema4hSlow * 1.0005) bias4H = "Bullish";
-    else if (ema4hFast < ema4hSlow * 0.9995) bias4H = "Bearish";
-  }
-
-  const fallbackAtr = atr1h && atr1h > 0 ? atr1h : price * 0.005;
-
-  // Batas jarak pending limit agar realistis terjemput (<= 2.5x ATR 1H)
-  const maxLimitDistance = fallbackAtr * 2.5;
+  // D1 dikunci; 4H & 1H bebas mencari zona retest limit order
+  const maxLimitDistance = atr1h * adaptive.maxLimitMult;
   const distToSupport = price - supportZone;
   const distToResistance = resistanceZone - price;
 
+  const d1AllowsBuy = biasD1 !== "Bearish";
+  const d1AllowsSell = biasD1 !== "Bullish";
+
   const canBuyLimit =
-    bias4H !== "Bearish" &&
-    distToSupport > 0 &&
-    distToSupport <= maxLimitDistance;
+    d1AllowsBuy && distToSupport > 0 && distToSupport <= maxLimitDistance;
 
   const canSellLimit =
-    bias4H !== "Bullish" &&
-    distToResistance > 0 &&
-    distToResistance <= maxLimitDistance;
+    d1AllowsSell && distToResistance > 0 && distToResistance <= maxLimitDistance;
 
   let signal = "WAIT";
   let orderType = "NONE";
@@ -378,26 +435,26 @@ function computeDeterministicDraft(symbol, category, marketData) {
   let tp2 = null;
   let rr = null;
   let ruleReason =
-    "Tidak ada setup limit order yang memenuhi syarat jarak S/R dan bias 4H.";
+    "Tidak ada setup limit order yang memenuhi syarat D1 dan batas adaptif S/R.";
 
   if (canBuyLimit) {
     const candidateEntry = Number(
-      (supportZone + fallbackAtr * 0.15).toFixed(decimals)
+      (supportZone + atr1h * adaptive.entryBuf).toFixed(decimals)
     );
     const candidateSl = Number(
-      (supportZone - fallbackAtr * 0.5).toFixed(decimals)
+      (supportZone - atr1h * adaptive.slBuf).toFixed(decimals)
     );
     const risk = candidateEntry - candidateSl;
     const candidateTp1 = Number(
       Math.max(
-        candidateEntry + risk * 1.5,
+        candidateEntry + risk * adaptive.tp1Mult,
         resistanceZone > candidateEntry
           ? resistanceZone
-          : candidateEntry + risk * 1.5
+          : candidateEntry + risk * adaptive.tp1Mult
       ).toFixed(decimals)
     );
     const candidateTp2 = Number(
-      (candidateEntry + risk * 2.5).toFixed(decimals)
+      (candidateEntry + risk * adaptive.tp2Mult).toFixed(decimals)
     );
     const calcRr = risk > 0 ? (candidateTp1 - candidateEntry) / risk : 0;
 
@@ -405,7 +462,7 @@ function computeDeterministicDraft(symbol, category, marketData) {
       candidateSl < candidateEntry &&
       candidateEntry < candidateTp1 &&
       candidateTp1 < candidateTp2 &&
-      calcRr >= 1.2
+      calcRr >= adaptive.minRR
     ) {
       signal = "BUY LIMIT";
       orderType = "LIMIT";
@@ -414,32 +471,33 @@ function computeDeterministicDraft(symbol, category, marketData) {
       tp1 = candidateTp1;
       tp2 = candidateTp2;
       rr = Number(calcRr.toFixed(2));
-      ruleReason = `Pending BUY LIMIT di zona retest support (jarak ${fmt(
-        distToSupport,
+      ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
+        2
+      )}x): D1 ${biasD1}, BUY LIMIT di support (${fmt(
+        supportZone,
         decimals
-      )} <= ${fmt(maxLimitDistance, decimals)}) searah struktur 4H.`;
+      )}); 4H/1H bebas.`;
     } else {
-      ruleReason =
-        "Setup BUY LIMIT gagal lolos validasi urutan SL/Entry/TP atau minimal R:R 1.2.";
+      ruleReason = `Setup BUY LIMIT gagal lolos urutan SL/Entry/TP atau minimal R:R ${adaptive.minRR}.`;
     }
   } else if (canSellLimit) {
     const candidateEntry = Number(
-      (resistanceZone - fallbackAtr * 0.15).toFixed(decimals)
+      (resistanceZone - atr1h * adaptive.entryBuf).toFixed(decimals)
     );
     const candidateSl = Number(
-      (resistanceZone + fallbackAtr * 0.5).toFixed(decimals)
+      (resistanceZone + atr1h * adaptive.slBuf).toFixed(decimals)
     );
     const risk = candidateSl - candidateEntry;
     const candidateTp1 = Number(
       Math.min(
-        candidateEntry - risk * 1.5,
+        candidateEntry - risk * adaptive.tp1Mult,
         supportZone < candidateEntry
           ? supportZone
-          : candidateEntry - risk * 1.5
+          : candidateEntry - risk * adaptive.tp1Mult
       ).toFixed(decimals)
     );
     const candidateTp2 = Number(
-      (candidateEntry - risk * 2.5).toFixed(decimals)
+      (candidateEntry - risk * adaptive.tp2Mult).toFixed(decimals)
     );
     const calcRr = risk > 0 ? (candidateEntry - candidateTp1) / risk : 0;
 
@@ -447,7 +505,7 @@ function computeDeterministicDraft(symbol, category, marketData) {
       candidateTp2 < candidateTp1 &&
       candidateTp1 < candidateEntry &&
       candidateEntry < candidateSl &&
-      calcRr >= 1.2
+      calcRr >= adaptive.minRR
     ) {
       signal = "SELL LIMIT";
       orderType = "LIMIT";
@@ -456,25 +514,34 @@ function computeDeterministicDraft(symbol, category, marketData) {
       tp1 = candidateTp1;
       tp2 = candidateTp2;
       rr = Number(calcRr.toFixed(2));
-      ruleReason = `Pending SELL LIMIT di zona retest resistance (jarak ${fmt(
-        distToResistance,
+      ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
+        2
+      )}x): D1 ${biasD1}, SELL LIMIT di resistance (${fmt(
+        resistanceZone,
         decimals
-      )} <= ${fmt(maxLimitDistance, decimals)}) searah struktur 4H.`;
+      )}); 4H/1H bebas.`;
     } else {
-      ruleReason =
-        "Setup SELL LIMIT gagal lolos validasi urutan TP/Entry/SL atau minimal R:R 1.2.";
+      ruleReason = `Setup SELL LIMIT gagal lolos urutan TP/Entry/SL atau minimal R:R ${adaptive.minRR}.`;
     }
-  } else if (bias4H === "Bearish" && distToSupport > 0 && distToSupport <= maxLimitDistance) {
-    ruleReason =
-      "Harga di atas support namun bias 4H Bearish; menunggu flip S/R atau retest resistance untuk SELL LIMIT.";
-  } else if (bias4H === "Bullish" && distToResistance > 0 && distToResistance <= maxLimitDistance) {
-    ruleReason =
-      "Harga di bawah resistance namun bias 4H Bullish; menunggu breakout & retest support untuk BUY LIMIT.";
+  } else if (
+    !d1AllowsBuy &&
+    distToSupport > 0 &&
+    distToSupport <= maxLimitDistance
+  ) {
+    ruleReason = `D1 ${biasD1} menolak BUY LIMIT di support; menunggu setup SELL LIMIT searah D1.`;
+  } else if (
+    !d1AllowsSell &&
+    distToResistance > 0 &&
+    distToResistance <= maxLimitDistance
+  ) {
+    ruleReason = `D1 ${biasD1} menolak SELL LIMIT di resistance; menunggu setup BUY LIMIT searah D1.`;
   } else {
-    ruleReason = `Jarak ke zona S/R di luar batas limit order (S:${fmt(
+    ruleReason = `Rejim ${vol.regime} (${vol.ratio.toFixed(
+      2
+    )}x): jarak ke S/R di luar batas limit ${adaptive.maxLimitMult}x ATR (S:${fmt(
       supportZone,
       decimals
-    )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(fallbackAtr, decimals)}).`;
+    )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(atr1h, decimals)}).`;
   }
 
   return {
@@ -482,11 +549,16 @@ function computeDeterministicDraft(symbol, category, marketData) {
     category,
     categoryLabel: label,
     decimals,
+    biasD1,
     bias4H,
+    bias1H,
+    volRegime: vol.regime,
+    volRatio: Number(vol.ratio.toFixed(2)),
+    adaptiveParams: adaptive,
     price,
     supportZone,
     resistanceZone,
-    atr1h: fallbackAtr,
+    atr1h,
     signal,
     orderType,
     entry,
@@ -504,7 +576,8 @@ function formatDeterministicBody(draft) {
   const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
   const lines = [
     "1. Bias / Struktur Pasar:",
-    `   • 4H: ${draft.bias4H} | Support: ${fmt(
+    `   • D1 (Kunci): ${draft.biasD1} | 4H (Bebas): ${draft.bias4H} | 1H (Bebas): ${draft.bias1H}`,
+    `   • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | Support: ${fmt(
       draft.supportZone,
       d
     )} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(
@@ -566,7 +639,7 @@ function validateNarrationAgainstDraft(aiText, draft) {
 
 async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
   const deterministicBody = formatDeterministicBody(draft);
-  const baseHeader = `📊 ${draft.symbol} (4H & 1H) | Risk 1.0%`;
+  const baseHeader = `📊 ${draft.symbol} (D1, 4H & 1H) | ${draft.volRegime} | Risk 1.0%`;
 
   if (!apiKey) {
     return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
@@ -579,12 +652,13 @@ async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
   const d = draft.decimals;
   const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
   const prompt = [
-    "Tugasmu HANYA menulis narasi singkat untuk draft limit order deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
+    "Tugasmu HANYA menulis narasi singkat untuk draft limit order adaptif-deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
     "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
     "",
     "DRAFT TERKUNCI (READ-ONLY):",
     `Symbol: ${draft.symbol}`,
-    `Bias 4H: ${draft.bias4H}`,
+    `Bias D1 (Kunci): ${draft.biasD1} | 4H (Bebas): ${draft.bias4H} | 1H (Bebas): ${draft.bias1H}`,
+    `Rejim Volatilitas: ${draft.volRegime} (${draft.volRatio}x)`,
     `Harga terakhir: ${fmt(draft.price, d)}`,
     `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(
       draft.resistanceZone,
