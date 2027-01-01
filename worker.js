@@ -70,21 +70,38 @@ export default {
     }
 
     if (text === "/cek" || text.startsWith("/cek ")) {
-      const arg = text.replace(/^\/cek\s*/, "").trim();
+      const arg = text.replace(/^\/cek\s*/i, "").trim();
       const parts = arg.split(/\s+/).filter(Boolean);
-      const cat = Number(parts[0] || "1");
-      const symbols = LISTS[cat] || LISTS[1];
 
-      const requestedSymbol = parts[1] ? parts[1].toUpperCase() : null;
-      const targetSymbol =
-        requestedSymbol && symbols.map((s) => s.toUpperCase()).includes(requestedSymbol)
-          ? requestedSymbol
-          : symbols[0];
+      let cat = 1;
+      let requestedPair = null;
+
+      if (parts.length === 0) {
+        cat = 1;
+      } else if (/^[1-7]$/.test(parts[0])) {
+        cat = Number(parts[0]);
+        requestedPair = parts[1] || null;
+      } else {
+        requestedPair = parts[0];
+      }
+
+      const defaultSymbols = LISTS[cat] || LISTS[1];
+      const targetSymbol = normalizeSymbol(requestedPair) || defaultSymbols[0];
 
       const marketData = await fetchMultiTimeframeOHLC(
         targetSymbol,
         env.TWELVEDATA_API_KEY
       );
+
+      if (!marketData.hasValidData) {
+        await sendTelegram(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          `📊 ${targetSymbol} (4H & 1H)\n\nData pasar tidak tersedia atau gagal diambil (${marketData.error || "cek simbol/API key TwelveData"}). Signal tidak diterbitkan.`
+        );
+        return new Response("OK", { status: 200 });
+      }
+
       const signalMessage = await generateSingleSignal(
         targetSymbol,
         cat,
@@ -106,6 +123,17 @@ export default {
   },
 };
 
+function normalizeSymbol(raw) {
+  const cleaned = String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9/]/g, "");
+  if (!cleaned) return null;
+  if (cleaned.includes("/")) return cleaned;
+  if (cleaned.length === 6) return `${cleaned.slice(0, 3)}/${cleaned.slice(3)}`;
+  return cleaned;
+}
+
 async function fetchTimeSeries(symbol, interval, outputsize, apiKey) {
   const url =
     `https://api.twelvedata.com/time_series` +
@@ -114,43 +142,49 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey) {
     `&outputsize=${outputsize}` +
     `&apikey=${encodeURIComponent(apiKey)}`;
 
-  const res = await fetch(url);
-  if (!res.ok) {
-    return { ok: false, error: `HTTP ${res.status}`, candles: [] };
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}`, candles: [] };
+    }
+
+    const data = await res.json();
+    if (
+      data?.status === "error" ||
+      !Array.isArray(data?.values) ||
+      data.values.length === 0
+    ) {
+      return {
+        ok: false,
+        error: data?.message || "Data time_series kosong",
+        candles: [],
+      };
+    }
+
+    const candles = data.values
+      .slice(0, outputsize)
+      .reverse()
+      .map((v) => ({
+        datetime: v.datetime,
+        open: Number(v.open),
+        high: Number(v.high),
+        low: Number(v.low),
+        close: Number(v.close),
+        volume: v.volume !== undefined ? Number(v.volume) : null,
+      }));
+
+    return { ok: true, error: null, candles };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Network error", candles: [] };
   }
-
-  const data = await res.json();
-  if (
-    data?.status === "error" ||
-    !Array.isArray(data?.values) ||
-    data.values.length === 0
-  ) {
-    return {
-      ok: false,
-      error: data?.message || "Data time_series kosong",
-      candles: [],
-    };
-  }
-
-  const candles = data.values
-    .slice(0, outputsize)
-    .reverse()
-    .map((v) => ({
-      datetime: v.datetime,
-      open: Number(v.open),
-      high: Number(v.high),
-      low: Number(v.low),
-      close: Number(v.close),
-      volume: v.volume !== undefined ? Number(v.volume) : null,
-    }));
-
-  return { ok: true, error: null, candles };
 }
 
 async function fetchMultiTimeframeOHLC(symbol, apiKey) {
   if (!apiKey) {
     return {
       symbol,
+      hasValidData: false,
+      error: "TWELVEDATA_API_KEY belum diisi",
       h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       promptText: `${symbol}: TWELVEDATA_API_KEY belum diisi.`,
@@ -171,24 +205,39 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
   };
 
   let fallbackQuote = "";
+  let quoteOk = false;
+
   if (!h4.ok || !h1.ok) {
-    const qRes = await fetch(
-      `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
-        symbol
-      )}&apikey=${encodeURIComponent(apiKey)}`
-    );
-    if (qRes.ok) {
-      const q = await qRes.json();
-      if (q?.close || q?.price) {
-        fallbackQuote = `\n[QUOTE FALLBACK] ${symbol}: ${q.close ?? q.price} (H:${
-          q.high ?? "-"
-        }, L:${q.low ?? "-"}, ${q.percent_change ?? 0}%)`;
+    try {
+      const qRes = await fetch(
+        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
+          symbol
+        )}&apikey=${encodeURIComponent(apiKey)}`
+      );
+      if (qRes.ok) {
+        const q = await qRes.json();
+        const price = q?.close ?? q?.price;
+        if (price !== undefined && price !== null && !q?.code) {
+          quoteOk = true;
+          fallbackQuote = `\n[QUOTE FALLBACK] ${symbol}: ${price} (H:${
+            q?.high ?? "-"
+          }, L:${q?.low ?? "-"}, ${q?.percent_change ?? 0}%)`;
+        }
       }
+    } catch {
+      // abaikan error fallback quote
     }
   }
 
+  const hasValidData = h4.ok || h1.ok || quoteOk;
+  const error = !hasValidData
+    ? [h4.error, h1.error].filter(Boolean).join(" | ")
+    : null;
+
   return {
     symbol,
+    hasValidData,
+    error,
     h4,
     h1,
     promptText: `${formatCandles("4H", h4)}\n\n${formatCandles(
@@ -204,35 +253,27 @@ async function generateSingleSignal(symbol, category, marketData, apiKey, env = 
     ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
     : GEMINI_MODELS;
 
-  const activeModelName = env.GEMINI_MODEL || GEMINI_MODELS[0];
-  const header = `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${activeModelName}`;
+  const fallbackHeader = `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${modelList[0]}`;
 
   if (!apiKey) {
-    return `${header}\n\nGEMINI_API_KEY belum diisi.`;
+    return `${fallbackHeader}\n\nGEMINI_API_KEY belum diisi.`;
   }
 
   const prompt = [
-    `Kamu adalah analis teknikal. Gunakan struktur 4H sebagai bias utama dan 1H sebagai konfirmasi entry/SL/TP. Berikan HANYA SATU signal terbaik untuk ${symbol} (Kategori ${category} - ${label}). Jangan berikan banyak signal sekaligus.`,
-    "Gunakan format persis seperti ini (bahasa Indonesia, ringkas, tanpa disclaimer panjang):",
-    `📊 ${symbol} (1h) | Risk 1.0% | Model: <model_yang_dipakai>`,
-    "",
-    `Berikut adalah ringkasan analisis price action ${symbol} berdasarkan data OHLC 4H dan 1H:`,
-    "",
-    "1. **Bias / Struktur Pasar:**",
-    "   * ...",
-    "",
-    "2. **Sinyal:**",
-    "   * **BUY / SELL / WAIT** (Risiko per trade: 1.0%)",
-    "",
-    "3. **Area Entry, SL, dan TP:**",
-    "   * **Area Entry:** ...",
-    "   * **Stop Loss (SL):** ...",
-    "   * **Take Profit (TP):**",
-    "     * TP1: ...",
-    "     * TP2: ...",
-    "",
-    "4. **Alasan Singkat:**",
-    "   * ...",
+    `Kamu adalah analis teknikal. Gunakan struktur 4H sebagai bias utama dan 1H sebagai konfirmasi titik Entry, SL, dan TP. Berikan HANYA SATU signal untuk ${symbol} (Kategori ${category} - ${label}). Jangan berikan banyak signal sekaligus.`,
+    "JANGAN menulis baris header 📊 atau kata 'Model:'. Mulai langsung dari nomor 1.",
+    "Gunakan format persis berikut (bahasa Indonesia, ringkas, angka spesifik berdasarkan data OHLC):",
+    "1. Bias / Struktur Pasar:",
+    "   • ...",
+    "2. Sinyal:",
+    "   • BUY / SELL / WAIT (Risiko per trade: 1.0%)",
+    "3. Titik Entry, SL, dan TP:",
+    "   • Entry: ...",
+    "   • Stop Loss (SL): ...",
+    "   • TP1: ...",
+    "   • TP2: ...",
+    "4. Alasan Singkat:",
+    "   • ...",
     "",
     `Data OHLC:\n${marketData.promptText}`,
   ].join("\n");
@@ -258,11 +299,16 @@ async function generateSingleSignal(symbol, category, marketData, apiKey, env = 
       const aiText =
         json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
       if (!aiText) {
-        return `${header}\n\nGemini tidak mengembalikan teks signal.`;
+        return `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${model}\n\nGemini tidak mengembalikan teks signal.`;
       }
-      return aiText.includes("📊")
-        ? aiText.replace(/Model:\s*<model_yang_dipakai>/i, `Model: ${model}`)
-        : `📊 ${symbol} (1h) | Risk 1.0% | Model: ${model}\n\n${aiText}`;
+
+      const cleanBody = aiText
+        .replace(/^📊[^\n]*\n*/i, "")
+        .replace(/\*\*/g, "")
+        .replace(/^\s*\*\s+/gm, "• ")
+        .trim();
+
+      return `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${model}\n\n${cleanBody}`;
     }
 
     lastStatus = res.status;
@@ -279,7 +325,7 @@ async function generateSingleSignal(symbol, category, marketData, apiKey, env = 
   }
 
   const suffix = lastDetail ? ` (${lastDetail.slice(0, 120)})` : "";
-  return `${header}\n\nGemini gagal merespons (${lastStatus})${suffix}.`;
+  return `${fallbackHeader}\n\nGemini gagal merespons (${lastStatus})${suffix}.`;
 }
 
 async function sendTelegram(token, chatId, text) {
@@ -296,3 +342,4 @@ async function sendTelegram(token, chatId, text) {
     }),
   });
 }
+
