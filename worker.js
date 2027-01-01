@@ -97,20 +97,20 @@ export default {
         await sendTelegram(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
-          `📊 ${targetSymbol} (4H & 1H)\n\nData pasar tidak tersedia atau gagal diambil (${marketData.error || "cek simbol/API key TwelveData"}). Signal tidak diterbitkan.`
+          `📊 ${targetSymbol} (4H & 1H)\n\nData pasar tidak tersedia (${marketData.error || "cek simbol/API key TwelveData"}). Signal tidak diterbitkan.`
         );
         return new Response("OK", { status: 200 });
       }
 
-      const signalMessage = await generateSingleSignal(
-        targetSymbol,
-        cat,
+      const draft = computeDeterministicDraft(targetSymbol, cat, marketData);
+      const finalMessage = await buildHybridSignalMessage(
+        draft,
         marketData,
         env.GEMINI_API_KEY,
         env
       );
 
-      await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, signalMessage);
+      await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, finalMessage);
       return new Response("OK", { status: 200 });
     }
 
@@ -132,6 +132,20 @@ function normalizeSymbol(raw) {
   if (cleaned.includes("/")) return cleaned;
   if (cleaned.length === 6) return `${cleaned.slice(0, 3)}/${cleaned.slice(3)}`;
   return cleaned;
+}
+
+function decimalsForSymbol(symbol, refPrice) {
+  if (symbol.includes("JPY") || symbol.includes("IDR")) return 2;
+  if (symbol.startsWith("XAU") || symbol.startsWith("XAG")) return 2;
+  if (symbol.startsWith("BTC") || symbol.startsWith("ETH") || symbol.startsWith("SOL") || symbol.startsWith("BNB")) return 2;
+  if (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) return 2;
+  if (typeof refPrice === "number" && refPrice >= 100) return 2;
+  return 5;
+}
+
+function fmt(val, decimals) {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "N/A";
+  return Number(val).toFixed(decimals);
 }
 
 async function fetchTimeSeries(symbol, interval, outputsize, apiKey) {
@@ -171,12 +185,67 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey) {
         low: Number(v.low),
         close: Number(v.close),
         volume: v.volume !== undefined ? Number(v.volume) : null,
-      }));
+      }))
+      .filter(
+        (c) =>
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close)
+      );
 
-    return { ok: true, error: null, candles };
+    return { ok: candles.length > 0, error: candles.length ? null : "OHLC tidak valid", candles };
   } catch (err) {
     return { ok: false, error: err?.message || "Network error", candles: [] };
   }
+}
+
+function calcEMA(values, period) {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  const k = 2 / (period + 1);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function calcATR(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length < 2) return null;
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const curr = candles[i];
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(
+      curr.high - curr.low,
+      Math.abs(curr.high - prevClose),
+      Math.abs(curr.low - prevClose)
+    );
+    trs.push(tr);
+  }
+  const slice = trs.slice(-period);
+  return slice.reduce((a, b) => a + b, 0) / slice.length;
+}
+
+function extractSwings(candles) {
+  const highs = [];
+  const lows = [];
+  for (let i = 1; i < candles.length - 1; i++) {
+    if (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high) {
+      highs.push(candles[i].high);
+    }
+    if (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low) {
+      lows.push(candles[i].low);
+    }
+  }
+  const allHighs = candles.map((c) => c.high);
+  const allLows = candles.map((c) => c.low);
+  return {
+    lastSwingHigh: highs.length ? highs[highs.length - 1] : Math.max(...allHighs),
+    lastSwingLow: lows.length ? lows[lows.length - 1] : Math.min(...allLows),
+    rangeHigh: Math.max(...allHighs),
+    rangeLow: Math.min(...allLows),
+  };
 }
 
 async function fetchMultiTimeframeOHLC(symbol, apiKey) {
@@ -187,24 +256,16 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
       error: "TWELVEDATA_API_KEY belum diisi",
       h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
       h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
-      promptText: `${symbol}: TWELVEDATA_API_KEY belum diisi.`,
+      referencePrice: null,
     };
   }
 
   const [h4, h1] = await Promise.all([
-    fetchTimeSeries(symbol, "4h", 12, apiKey),
-    fetchTimeSeries(symbol, "1h", 15, apiKey),
+    fetchTimeSeries(symbol, "4h", 24, apiKey),
+    fetchTimeSeries(symbol, "1h", 30, apiKey),
   ]);
 
-  const formatCandles = (label, tf) => {
-    if (!tf.ok) return `[${label}] Gagal: ${tf.error}`;
-    const rows = tf.candles.map(
-      (c) => `${c.datetime} | O:${c.open} H:${c.high} L:${c.low} C:${c.close}`
-    );
-    return `[${label}]\n${rows.join("\n")}`;
-  };
-
-  let fallbackQuote = "";
+  let fallbackQuote = null;
   let quoteOk = false;
 
   if (!h4.ok || !h1.ok) {
@@ -216,12 +277,10 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
       );
       if (qRes.ok) {
         const q = await qRes.json();
-        const price = q?.close ?? q?.price;
-        if (price !== undefined && price !== null && !q?.code) {
+        const price = Number(q?.close ?? q?.price);
+        if (Number.isFinite(price) && !q?.code) {
           quoteOk = true;
-          fallbackQuote = `\n[QUOTE FALLBACK] ${symbol}: ${price} (H:${
-            q?.high ?? "-"
-          }, L:${q?.low ?? "-"}, ${q?.percent_change ?? 0}%)`;
+          fallbackQuote = { price };
         }
       }
     } catch {
@@ -229,103 +288,292 @@ async function fetchMultiTimeframeOHLC(symbol, apiKey) {
     }
   }
 
-  const hasValidData = h4.ok || h1.ok || quoteOk;
-  const error = !hasValidData
-    ? [h4.error, h1.error].filter(Boolean).join(" | ")
-    : null;
+  const lastH1 = h1.candles[h1.candles.length - 1];
+  const lastH4 = h4.candles[h4.candles.length - 1];
+  const referencePrice = lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
 
   return {
     symbol,
-    hasValidData,
-    error,
+    hasValidData: h4.ok || h1.ok || quoteOk,
+    error: !(h4.ok || h1.ok || quoteOk)
+      ? [h4.error, h1.error].filter(Boolean).join(" | ")
+      : null,
     h4,
     h1,
-    promptText: `${formatCandles("4H", h4)}\n\n${formatCandles(
-      "1H",
-      h1
-    )}${fallbackQuote}`,
+    referencePrice,
+    usedFallbackQuote: (!h4.ok || !h1.ok) && quoteOk,
   };
 }
 
-async function generateSingleSignal(symbol, category, marketData, apiKey, env = {}) {
+function computeDeterministicDraft(symbol, category, marketData) {
   const label = LIST_LABELS[category] || "Utama";
+  const h4Candles = marketData.h4?.candles || [];
+  const h1Candles = marketData.h1?.candles || [];
+
+  const lastH1 = h1Candles[h1Candles.length - 1];
+  const prevH1 = h1Candles.length > 1 ? h1Candles[h1Candles.length - 2] : lastH1;
+  const price = marketData.referencePrice;
+  const decimals = decimalsForSymbol(symbol, price);
+
+  const atr1h = calcATR(h1Candles, 14);
+  const ema4hFast = calcEMA(h4Candles.map((c) => c.close), 8);
+  const ema4hSlow = calcEMA(h4Candles.map((c) => c.close), 20);
+  const ema1hFast = calcEMA(h1Candles.map((c) => c.close), 9);
+
+  const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
+  const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
+
+  const supportZone = Math.min(
+    h1Swings?.lastSwingLow ?? price,
+    h4Swings?.lastSwingLow ?? price
+  );
+  const resistanceZone = Math.max(
+    h1Swings?.lastSwingHigh ?? price,
+    h4Swings?.lastSwingHigh ?? price
+  );
+
+  let bias4H = "Netral";
+  if (ema4hFast !== null && ema4hSlow !== null) {
+    if (ema4hFast > ema4hSlow * 1.0005) bias4H = "Bullish";
+    else if (ema4hFast < ema4hSlow * 0.9995) bias4H = "Bearish";
+  }
+
+  const fallbackAtr = atr1h && atr1h > 0 ? atr1h : price * 0.005;
+
+  // Syarat 1 & 2: Retest S/R + jarak ke zona retest <= 1.0 * ATR 1H + konfirmasi candle 1H
+  const distToSupport = Math.abs(price - supportZone);
+  const distToResistance = Math.abs(resistanceZone - price);
+  const retestTolerance = fallbackAtr * 1.0;
+
+  const h1BullishRejection =
+    lastH1 && lastH1.close >= lastH1.open && (prevH1 ? prevH1.low <= supportZone + retestTolerance : true);
+  const h1BearishRejection =
+    lastH1 && lastH1.close <= lastH1.open && (prevH1 ? prevH1.high >= resistanceZone - retestTolerance : true);
+
+  let signal = "WAIT";
+  let entry = null;
+  let sl = null;
+  let tp1 = null;
+  let tp2 = null;
+  let rr = null;
+  let ruleReason = "Belum ada retest S/R valid yang memenuhi syarat keras.";
+
+  const canBuy =
+    bias4H !== "Bearish" &&
+    distToSupport <= retestTolerance &&
+    h1BullishRejection &&
+    (ema1hFast === null || price >= supportZone - fallbackAtr * 0.25);
+
+  const canSell =
+    bias4H !== "Bullish" &&
+    distToResistance <= retestTolerance &&
+    h1BearishRejection &&
+    (ema1hFast === null || price <= resistanceZone + fallbackAtr * 0.25);
+
+  if (canBuy) {
+    const candidateEntry = Number(((price + supportZone) / 2).toFixed(decimals));
+    const candidateSl = Number((supportZone - fallbackAtr * 0.5).toFixed(decimals));
+    const risk = candidateEntry - candidateSl;
+    const candidateTp1 = Number(
+      Math.max(candidateEntry + risk * 1.5, resistanceZone > candidateEntry ? resistanceZone : candidateEntry + risk * 1.5).toFixed(decimals)
+    );
+    const candidateTp2 = Number((candidateEntry + risk * 2.5).toFixed(decimals));
+    const calcRr = risk > 0 ? (candidateTp1 - candidateEntry) / risk : 0;
+
+    // Syarat 3: Urutan level & minimal R:R 1.2
+    if (candidateSl < candidateEntry && candidateEntry < candidateTp1 && candidateTp1 < candidateTp2 && calcRr >= 1.2) {
+      signal = "BUY";
+      entry = candidateEntry;
+      sl = candidateSl;
+      tp1 = candidateTp1;
+      tp2 = candidateTp2;
+      rr = Number(calcRr.toFixed(2));
+      ruleReason = `Retest support valid (jarak ${fmt(distToSupport, decimals)} <= ATR ${fmt(fallbackAtr, decimals)}) dengan konfirmasi 1H.`;
+    } else {
+      ruleReason = "Struktur BUY gagal lolos validasi urutan SL/Entry/TP atau minimal R:R 1.2.";
+    }
+  } else if (canSell) {
+    const candidateEntry = Number(((price + resistanceZone) / 2).toFixed(decimals));
+    const candidateSl = Number((resistanceZone + fallbackAtr * 0.5).toFixed(decimals));
+    const risk = candidateSl - candidateEntry;
+    const candidateTp1 = Number(
+      Math.min(candidateEntry - risk * 1.5, supportZone < candidateEntry ? supportZone : candidateEntry - risk * 1.5).toFixed(decimals)
+    );
+    const candidateTp2 = Number((candidateEntry - risk * 2.5).toFixed(decimals));
+    const calcRr = risk > 0 ? (candidateEntry - candidateTp1) / risk : 0;
+
+    if (candidateTp2 < candidateTp1 && candidateTp1 < candidateEntry && candidateEntry < candidateSl && calcRr >= 1.2) {
+      signal = "SELL";
+      entry = candidateEntry;
+      sl = candidateSl;
+      tp1 = candidateTp1;
+      tp2 = candidateTp2;
+      rr = Number(calcRr.toFixed(2));
+      ruleReason = `Retest resistance valid (jarak ${fmt(distToResistance, decimals)} <= ATR ${fmt(fallbackAtr, decimals)}) dengan konfirmasi 1H.`;
+    } else {
+      ruleReason = "Struktur SELL gagal lolos validasi urutan TP/Entry/SL atau minimal R:R 1.2.";
+    }
+  } else {
+    if (bias4H === "Bearish" && distToSupport <= retestTolerance) {
+      ruleReason = "Harga dekat support namun bias 4H Bearish; menunggu flip S/R atau retest resistance.";
+    } else if (bias4H === "Bullish" && distToResistance <= retestTolerance) {
+      ruleReason = "Harga dekat resistance namun bias 4H Bullish; menunggu breakout & retest support.";
+    } else {
+      ruleReason = `Harga berada di luar zona retest S/R (S:${fmt(supportZone, decimals)} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(fallbackAtr, decimals)}).`;
+    }
+  }
+
+  return {
+    symbol,
+    category,
+    categoryLabel: label,
+    decimals,
+    bias4H,
+    price,
+    supportZone,
+    resistanceZone,
+    atr1h: fallbackAtr,
+    signal,
+    entry,
+    sl,
+    tp1,
+    tp2,
+    rr,
+    ruleReason,
+    usedFallbackQuote: Boolean(marketData.usedFallbackQuote),
+  };
+}
+
+function formatDeterministicBody(draft) {
+  const d = draft.decimals;
+  const lines = [
+    "1. Bias / Struktur Pasar:",
+    `   • 4H: ${draft.bias4H} | Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
+    "2. Sinyal:",
+    `   • ${draft.signal} (Risiko per trade: 1.0%)`,
+    "3. Titik Entry, SL, dan TP (Retest S/R):",
+  ];
+
+  if (draft.signal === "WAIT") {
+    lines.push("   • Entry: Tunggu retest zona S/R");
+    lines.push("   • Stop Loss (SL): -");
+    lines.push("   • TP1: -");
+    lines.push("   • TP2: -");
+  } else {
+    lines.push(`   • Entry: ${fmt(draft.entry, d)}`);
+    lines.push(`   • Stop Loss (SL): ${fmt(draft.sl, d)}`);
+    lines.push(`   • TP1: ${fmt(draft.tp1, d)}`);
+    lines.push(`   • TP2: ${fmt(draft.tp2, d)} (R:R ~${draft.rr})`);
+  }
+
+  lines.push("4. Alasan Singkat:");
+  lines.push(`   • ${draft.ruleReason}`);
+
+  if (draft.usedFallbackQuote) {
+    lines.push("   • Catatan: Sebagian data memakai quote fallback.");
+  }
+
+  return lines.join("\n");
+}
+
+function validateNarrationAgainstDraft(aiText, draft) {
+  if (!aiText) return false;
+  const upper = aiText.toUpperCase();
+
+  // Cegah AI membalik arah sinyal
+  if (draft.signal === "BUY" && /\bSELL\b/.test(upper)) return false;
+  if (draft.signal === "SELL" && /\bBUY\b/.test(upper)) return false;
+  if (draft.signal === "WAIT" && (/\bBUY\b/.test(upper) || /\bSELL\b/.test(upper))) return false;
+
+  // Pastikan memuat 4 bagian utama
+  return (
+    aiText.includes("1. Bias") &&
+    aiText.includes("2. Sinyal") &&
+    aiText.includes("3. Titik Entry") &&
+    aiText.includes("4. Alasan Singkat")
+  );
+}
+
+async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
+  const deterministicBody = formatDeterministicBody(draft);
+  const baseHeader = `📊 ${draft.symbol} (4H & 1H) | Risk 1.0%`;
+
+  if (!apiKey) {
+    return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
+  }
+
   const modelList = env.GEMINI_MODEL
     ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
     : GEMINI_MODELS;
 
-  const fallbackHeader = `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${modelList[0]}`;
-
-  if (!apiKey) {
-    return `${fallbackHeader}\n\nGEMINI_API_KEY belum diisi.`;
-  }
-
+  const d = draft.decimals;
   const prompt = [
-    `Kamu adalah analis teknikal. Gunakan struktur 4H sebagai bias utama dan 1H sebagai konfirmasi titik Entry, SL, dan TP. Berikan HANYA SATU signal untuk ${symbol} (Kategori ${category} - ${label}). Jangan berikan banyak signal sekaligus.`,
-    "JANGAN menulis baris header 📊 atau kata 'Model:'. Mulai langsung dari nomor 1.",
-    "Gunakan format persis berikut (bahasa Indonesia, ringkas, angka spesifik berdasarkan data OHLC):",
+    "Tugasmu HANYA menulis narasi singkat untuk draft sinyal deterministik berikut. DILARANG mengubah Sinyal, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
+    "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
+    "",
+    "DRAFT TERKUNCI (READ-ONLY):",
+    `Symbol: ${draft.symbol}`,
+    `Bias 4H: ${draft.bias4H}`,
+    `Harga terakhir: ${fmt(draft.price, d)}`,
+    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
+    `Sinyal: ${draft.signal}`,
+    `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`,
+    `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
+    `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
+    `TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
+    `Alasan dasar: ${draft.ruleReason}`,
+    "",
+    "FORMAT KELUARAN:",
     "1. Bias / Struktur Pasar:",
     "   • ...",
     "2. Sinyal:",
-    "   • BUY / SELL / WAIT (Risiko per trade: 1.0%)",
-    "3. Titik Entry, SL, dan TP:",
-    "   • Entry: ...",
-    "   • Stop Loss (SL): ...",
-    "   • TP1: ...",
-    "   • TP2: ...",
+    `   • ${draft.signal} (Risiko per trade: 1.0%)`,
+    "3. Titik Entry, SL, dan TP (Retest S/R):",
+    `   • Entry: ${draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)}`,
+    `   • Stop Loss (SL): ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
+    `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
+    `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
     "4. Alasan Singkat:",
     "   • ...",
-    "",
-    `Data OHLC:\n${marketData.promptText}`,
   ].join("\n");
-
-  let lastStatus = null;
-  let lastDetail = "";
 
   for (const model of modelList) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-      }),
-    });
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.1, topP: 0.8 },
+        }),
+      });
 
-    if (res.ok) {
-      const json = await res.json();
-      const aiText =
-        json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-      if (!aiText) {
-        return `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${model}\n\nGemini tidak mengembalikan teks signal.`;
+      if (!res.ok) {
+        if (res.status !== 404) break;
+        continue;
       }
 
-      const cleanBody = aiText
+      const json = await res.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+      const cleanBody = rawText
         .replace(/^📊[^\n]*\n*/i, "")
         .replace(/\*\*/g, "")
         .replace(/^\s*\*\s+/gm, "• ")
         .trim();
 
-      return `📊 ${symbol} (4H & 1H) | Risk 1.0% | Model: ${model}\n\n${cleanBody}`;
-    }
-
-    lastStatus = res.status;
-    try {
-      const errJson = await res.json();
-      lastDetail = errJson?.error?.message || "";
+      if (validateNarrationAgainstDraft(cleanBody, draft)) {
+        return `${baseHeader} | Source: RULE+AI (${model})\n\n${cleanBody}`;
+      }
     } catch {
-      lastDetail = "";
-    }
-
-    if (res.status !== 404) {
-      break;
+      // lanjut fallback model atau RULE
     }
   }
 
-  const suffix = lastDetail ? ` (${lastDetail.slice(0, 120)})` : "";
-  return `${fallbackHeader}\n\nGemini gagal merespons (${lastStatus})${suffix}.`;
+  return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
 }
 
 async function sendTelegram(token, chatId, text) {
@@ -342,4 +590,3 @@ async function sendTelegram(token, chatId, text) {
     }),
   });
 }
-
