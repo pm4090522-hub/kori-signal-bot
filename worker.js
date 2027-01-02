@@ -108,7 +108,7 @@ export default {
     const baseDraft = computeDeterministicDraft(detected.symbol, detected.category, marketData);
     const finalDraft =
       mode === "rule"
-        ? computeRuleOnlySignal(baseDraft, strictRr, forceSignal)
+        ? computeRuleOnlySignal(baseDraft, marketData, strictRr, forceSignal)
         : await computeAiDraft(
             detected.symbol,
             baseDraft,
@@ -130,6 +130,20 @@ export default {
     });
   },
 };
+
+function getPriceDecimals(symbol) {
+  const upper = String(symbol || "").toUpperCase();
+  if (upper.includes("JPY")) return 3;
+  if (upper.includes("XAU") || upper.includes("GOLD")) return 2;
+  if (upper.includes("XAG") || upper.includes("SILVER")) return 3;
+  return 5;
+}
+
+function roundPrice(value, symbol) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const decimals = getPriceDecimals(symbol);
+  return Number(value.toFixed(decimals));
+}
 
 function isForceRuleOnly(env) {
   const v = String(env?.FORCE_RULE_ONLY || "").trim().toLowerCase();
@@ -294,7 +308,7 @@ async function runAnalysisAndReply(chatId, cmd, env, ctx, group = "major") {
   const baseDraft = computeDeterministicDraft(cmd.symbol, cmd.category, marketData);
   const finalDraft =
     effectiveMode === "rule"
-      ? computeRuleOnlySignal(baseDraft, cmd.strictRr, forceSignal)
+      ? computeRuleOnlySignal(baseDraft, marketData, cmd.strictRr, forceSignal)
       : await computeAiDraft(
           cmd.symbol,
           baseDraft,
@@ -546,6 +560,7 @@ function computeDeterministicDraft(symbol, category, marketData) {
     orderType: "NONE",
     source: "RULE",
     forcedSignal: false,
+    slSource: "NONE",
     entry: null,
     sl: null,
     tp1: null,
@@ -568,6 +583,79 @@ function computeDeterministicDraft(symbol, category, marketData) {
   };
 }
 
+function findNearestSwingLevel(candles, side, entry, atr) {
+  const list = Array.isArray(candles) ? candles : [];
+  if (list.length < 3 || !Number.isFinite(entry)) return null;
+
+  const buffer = atr > 0 ? atr * 0.15 : Math.abs(entry) * 0.0005;
+  const swings = [];
+
+  for (let i = 1; i < list.length - 1; i++) {
+    const prev = list[i - 1];
+    const curr = list[i];
+    const next = list[i + 1];
+
+    if (side === "BUY") {
+      const isSwingLow =
+        Number.isFinite(curr.low) &&
+        curr.low <= prev.low &&
+        curr.low <= next.low &&
+        curr.low < entry;
+      if (isSwingLow) {
+        swings.push({ price: curr.low, idx: i, dist: entry - curr.low });
+      }
+    } else if (side === "SELL") {
+      const isSwingHigh =
+        Number.isFinite(curr.high) &&
+        curr.high >= prev.high &&
+        curr.high >= next.high &&
+        curr.high > entry;
+      if (isSwingHigh) {
+        swings.push({ price: curr.high, idx: i, dist: curr.high - entry });
+      }
+    }
+  }
+
+  if (!swings.length) return null;
+
+  const minDist = atr > 0 ? atr * 0.25 : 0;
+  const valid = swings.filter((s) => s.dist >= minDist);
+  const pool = valid.length ? valid : swings;
+
+  pool.sort((a, b) => a.dist - b.dist || b.idx - a.idx);
+  const nearest = pool[0].price;
+  return side === "BUY" ? nearest - buffer : nearest + buffer;
+}
+
+function resolveStopLossFromSR(signal, entry, atr, marketData, baseDraft) {
+  const side = signal === "BUY LIMIT" ? "BUY" : signal === "SELL LIMIT" ? "SELL" : null;
+  if (!side || !Number.isFinite(entry)) {
+    return { sl: null, sourceTf: "NONE", usedSr: false };
+  }
+
+  const fallbackSl = side === "BUY" ? entry - atr * 1.2 : entry + atr * 1.2;
+  const sources = [
+    { tf: "1H", candles: marketData?.h1?.candles, maxSpan: baseDraft?.maxMove1H?.maxSpan },
+    { tf: "4H", candles: marketData?.h4?.candles, maxSpan: baseDraft?.maxMove4H?.maxSpan },
+    { tf: "1D", candles: marketData?.d1?.candles, maxSpan: baseDraft?.maxMove1D?.maxSpan },
+  ];
+
+  for (const src of sources) {
+    const candidateSl = findNearestSwingLevel(src.candles, side, entry, atr);
+    if (candidateSl == null || !Number.isFinite(candidateSl)) continue;
+
+    const risk = Math.abs(entry - candidateSl);
+    const maxAllowed = src.maxSpan && src.maxSpan > 0 ? src.maxSpan * 1.5 : Infinity;
+    const rightSide = side === "BUY" ? candidateSl < entry : candidateSl > entry;
+
+    if (rightSide && risk > 0 && risk <= maxAllowed) {
+      return { sl: candidateSl, sourceTf: `SR_${src.tf}`, usedSr: true };
+    }
+  }
+
+  return { sl: fallbackSl, sourceTf: "ATR_FALLBACK", usedSr: false };
+}
+
 function computeRiskReward(draft) {
   if (!draft.entry || !draft.sl || draft.entry === draft.sl) {
     return { tp1: null, tp2: null };
@@ -580,7 +668,7 @@ function computeRiskReward(draft) {
   };
 }
 
-function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) {
+function computeRuleOnlySignal(baseDraft, marketData, strictRr = false, forceSignal = true) {
   const candidatesTf = [
     {
       tf: "1D",
@@ -627,6 +715,7 @@ function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) 
       orderType: "NONE",
       source: "RULE_ONLY",
       forcedSignal: false,
+      slSource: "NONE",
       validationReason: "Data OHLC kosong",
     };
   }
@@ -655,17 +744,26 @@ function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) 
   let sl = null;
   let tp1 = null;
   let tp2 = null;
+  let slSource = "NONE";
 
   if (signal === "SELL LIMIT") {
-    entry = Number((ref + atr * 0.7).toFixed(5));
-    sl = Number((entry + atr * 1.2).toFixed(5));
-    tp1 = Number((entry - atr * 0.95).toFixed(5));
-    tp2 = Number((entry - atr * 2.8).toFixed(5));
+    const rawEntry = ref + atr * 0.7;
+    const sr = resolveStopLossFromSR(signal, rawEntry, atr, marketData, baseDraft);
+    entry = roundPrice(rawEntry, baseDraft.symbol);
+    sl = roundPrice(sr.sl, baseDraft.symbol);
+    tp1 = roundPrice(rawEntry - atr * 0.95, baseDraft.symbol);
+    tp2 = roundPrice(rawEntry - atr * 2.8, baseDraft.symbol);
+    slSource = sr.sourceTf;
+    ruleReason = `${ruleReason} SL=${slSource}.`;
   } else if (signal === "BUY LIMIT") {
-    entry = Number((ref - atr * 0.7).toFixed(5));
-    sl = Number((entry - atr * 1.2).toFixed(5));
-    tp1 = Number((entry + atr * 0.95).toFixed(5));
-    tp2 = Number((entry + atr * 2.8).toFixed(5));
+    const rawEntry = ref - atr * 0.7;
+    const sr = resolveStopLossFromSR(signal, rawEntry, atr, marketData, baseDraft);
+    entry = roundPrice(rawEntry, baseDraft.symbol);
+    sl = roundPrice(sr.sl, baseDraft.symbol);
+    tp1 = roundPrice(rawEntry + atr * 0.95, baseDraft.symbol);
+    tp2 = roundPrice(rawEntry + atr * 2.8, baseDraft.symbol);
+    slSource = sr.sourceTf;
+    ruleReason = `${ruleReason} SL=${slSource}.`;
   }
 
   const candidate = {
@@ -674,6 +772,7 @@ function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) 
     orderType: signal === "WAIT" ? "NONE" : signal,
     source: "RULE_ONLY",
     forcedSignal,
+    slSource,
     entry,
     sl,
     tp1,
@@ -693,7 +792,7 @@ function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) 
 
   return {
     ...candidate,
-    validationReason: forcedSignal ? "Rule paksa sinyal aktif" : "Rule independen OK",
+    validationReason: forcedSignal ? "Rule paksa sinyal aktif (SL S/R)" : "Rule independen OK (SL S/R)",
   };
 }
 
@@ -746,7 +845,7 @@ async function computeAiDraft(
   forceSignal = true
 ) {
   if (normalizeMode(mode) === "rule" || !apiKey) {
-    return computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
+    return computeRuleOnlySignal(baseDraft, marketData, strictRr, forceSignal);
   }
 
   const model = String(modelName || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
@@ -762,8 +861,8 @@ async function computeAiDraft(
     refs: { d1: baseDraft.ref1D, h4: baseDraft.ref4H, h1: baseDraft.ref1H },
     forceSignalWhenNeutral: forceSignal && allNeutral,
     orderInstruction: forceSignal
-      ? "Evaluasi 1D, 4H, dan 1H secara independen. Jika semuanya netral, tetap pilih BUY LIMIT atau SELL LIMIT terbaik berdasarkan posisi harga terhadap range dan set forced=true."
-      : "Gunakan BUY LIMIT, SELL LIMIT, atau WAIT tanpa filter R:R.",
+      ? "Evaluasi 1D, 4H, dan 1H secara independen. Tempatkan SL di support/resistance terdekat. Jika semuanya netral, tetap pilih BUY LIMIT atau SELL LIMIT terbaik dan set forced=true."
+      : "Gunakan BUY LIMIT, SELL LIMIT, atau WAIT dengan SL di support/resistance terdekat.",
     barsUsed: {
       d1: marketData.d1?.candles?.length || 0,
       h4: marketData.h4?.candles?.length || 0,
@@ -808,7 +907,7 @@ async function computeAiDraft(
     });
 
     if (!res.ok) {
-      const fallback = computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
+      const fallback = computeRuleOnlySignal(baseDraft, marketData, strictRr, forceSignal);
       return {
         ...fallback,
         validationReason: `Gemini HTTP ${res.status} (${model})`,
@@ -821,14 +920,39 @@ async function computeAiDraft(
     const parsed = JSON.parse(rawText);
 
     const isForced = Boolean(parsed.forced) || (forceSignal && allNeutral && parsed.signal !== "WAIT");
+    const rawEntry = parsed.entry != null ? Number(parsed.entry) : null;
+    let rawSl = parsed.sl != null ? Number(parsed.sl) : null;
+    let slSource = "AI";
+
+    if (
+      (parsed.signal === "BUY LIMIT" || parsed.signal === "SELL LIMIT") &&
+      Number.isFinite(rawEntry) &&
+      (!Number.isFinite(rawSl) ||
+        (baseDraft.maxMove1H?.maxSpan &&
+          Math.abs(rawEntry - rawSl) > baseDraft.maxMove1H.maxSpan * 1.5))
+    ) {
+      const sr = resolveStopLossFromSR(
+        parsed.signal,
+        rawEntry,
+        baseDraft.atr1h || baseDraft.atr4h || baseDraft.atr1d || 0,
+        marketData,
+        baseDraft
+      );
+      if (sr.sl != null) {
+        rawSl = sr.sl;
+        slSource = sr.sourceTf;
+      }
+    }
+
     const candidate = {
       ...baseDraft,
       signal: parsed.signal || "WAIT",
       forcedSignal: isForced,
-      entry: parsed.entry != null ? Number(parsed.entry) : null,
-      sl: parsed.sl != null ? Number(parsed.sl) : null,
-      tp1: parsed.tp1 != null ? Number(parsed.tp1) : null,
-      tp2: parsed.tp2 != null ? Number(parsed.tp2) : null,
+      slSource,
+      entry: roundPrice(rawEntry, symbol),
+      sl: roundPrice(rawSl, symbol),
+      tp1: roundPrice(parsed.tp1 != null ? Number(parsed.tp1) : null, symbol),
+      tp2: roundPrice(parsed.tp2 != null ? Number(parsed.tp2) : null, symbol),
       ruleReason: isForced
         ? `[FORCED] ${parsed.reason || baseDraft.ruleReason}`
         : parsed.reason || baseDraft.ruleReason,
@@ -844,6 +968,7 @@ async function computeAiDraft(
           ...baseDraft,
           ruleReason: `${candidate.ruleReason} (Fallback rule: ${check.reason})`,
         },
+        marketData,
         strictRr,
         forceSignal
       );
@@ -851,7 +976,7 @@ async function computeAiDraft(
 
     return finalizeDraftWithRR(baseDraft, candidate, check, strictRr);
   } catch {
-    const fallback = computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
+    const fallback = computeRuleOnlySignal(baseDraft, marketData, strictRr, forceSignal);
     return {
       ...fallback,
       validationReason: `Gemini error (${model})`,
@@ -863,19 +988,24 @@ async function computeAiDraft(
 function formatSignalMessage(draft, strictRr = false) {
   const labelCat = draft.category === "commodity" ? "Komoditas" : "Forex";
   const forcedTag = draft.forcedSignal ? " [FORCED]" : "";
-  const fmt = (n) => (typeof n === "number" && Number.isFinite(n) ? String(n) : "-");
+  const decimals = getPriceDecimals(draft.symbol);
+  const fmtPrice = (n) =>
+    typeof n === "number" && Number.isFinite(n) ? n.toFixed(decimals) : "-";
+  const fmtMetric = (n) =>
+    typeof n === "number" && Number.isFinite(n) ? n.toFixed(decimals + 1) : "-";
+
   const lines = [
     `*${draft.symbol} (${labelCat}) — ${draft.signal}${forcedTag}*`,
     `Mode: ${draft.source}${draft.modeUsed === "rule" ? " (manual)" : ""}${draft.forcedSignal ? " (forced)" : ""}${strictRr ? " (strict-rr)" : ""}`,
-    `Ref: \`${fmt(draft.referencePrice)}\` (1D \`${fmt(draft.ref1D)}\` | 4H \`${fmt(draft.ref4H)}\` | 1H \`${fmt(draft.ref1H)}\`)`,
-    `1D: ATR \`${fmt(draft.atr1d)}\` (${draft.vol1D?.regime}, ${draft.struct1D}) | Span \`${fmt(draft.maxMove1D?.maxSpan)}\` (${draft.maxMove1D?.bars || 0} bar)`,
-    `4H: ATR \`${fmt(draft.atr4h)}\` (${draft.vol4H?.regime}, ${draft.struct4H}) | Span \`${fmt(draft.maxMove4H?.maxSpan)}\` (${draft.maxMove4H?.bars || 0} bar)`,
-    `1H: ATR \`${fmt(draft.atr1h)}\` (${draft.vol1H?.regime}, ${draft.struct1H}) | Span \`${fmt(draft.maxMove1H?.maxSpan)}\` (${draft.maxMove1H?.bars || 0} bar)`,
+    `Ref: \`${fmtPrice(draft.referencePrice)}\` (1D \`${fmtPrice(draft.ref1D)}\` | 4H \`${fmtPrice(draft.ref4H)}\` | 1H \`${fmtPrice(draft.ref1H)}\`)`,
+    `1D: ATR \`${fmtMetric(draft.atr1d)}\` (${draft.vol1D?.regime}, ${draft.struct1D}) | Span \`${fmtPrice(draft.maxMove1D?.maxSpan)}\` (${draft.maxMove1D?.bars || 0} bar)`,
+    `4H: ATR \`${fmtMetric(draft.atr4h)}\` (${draft.vol4H?.regime}, ${draft.struct4H}) | Span \`${fmtPrice(draft.maxMove4H?.maxSpan)}\` (${draft.maxMove4H?.bars || 0} bar)`,
+    `1H: ATR \`${fmtMetric(draft.atr1h)}\` (${draft.vol1H?.regime}, ${draft.struct1H}) | Span \`${fmtPrice(draft.maxMove1H?.maxSpan)}\` (${draft.maxMove1H?.bars || 0} bar)`,
   ];
 
   if (draft.signal !== "WAIT") {
-    lines.push(`Entry: \`${fmt(draft.entry)}\` | SL: \`${fmt(draft.sl)}\``);
-    lines.push(`TP1: \`${fmt(draft.tp1)}\` | TP2: \`${fmt(draft.tp2)}\``);
+    lines.push(`Entry: \`${fmtPrice(draft.entry)}\` | SL: \`${fmtPrice(draft.sl)}\` (${draft.slSource || "SR"})`);
+    lines.push(`TP1: \`${fmtPrice(draft.tp1)}\` | TP2: \`${fmtPrice(draft.tp2)}\``);
     const rr1 = draft.rr?.tp1 != null ? `1:${draft.rr.tp1.toFixed(2)}` : "-";
     const rr2 = draft.rr?.tp2 != null ? `1:${draft.rr.tp2.toFixed(2)}` : "-";
     lines.push(`R:R: TP1 \`${rr1}\` | TP2 \`${rr2}\``);
