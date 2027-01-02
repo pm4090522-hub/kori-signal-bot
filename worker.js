@@ -93,6 +93,8 @@ export default {
 
     const rawSymbol = url.searchParams.get("symbol") || "EUR/USD";
     const ruleParam = url.searchParams.get("rule_only") === "1";
+    const forceParam = url.searchParams.get("force_signal");
+    const forceSignal = forceParam == null ? true : forceParam !== "0";
     const mode = resolveEffectiveMode(
       url.searchParams.get("mode") || (ruleParam ? "rule" : "ai"),
       env
@@ -106,7 +108,7 @@ export default {
     const baseDraft = computeDeterministicDraft(detected.symbol, detected.category, marketData);
     const finalDraft =
       mode === "rule"
-        ? computeRuleOnlySignal(baseDraft, strictRr)
+        ? computeRuleOnlySignal(baseDraft, strictRr, forceSignal)
         : await computeAiDraft(
             detected.symbol,
             baseDraft,
@@ -114,7 +116,8 @@ export default {
             env.GEMINI_API_KEY,
             mode,
             strictRr,
-            env.GEMINI_MODEL
+            env.GEMINI_MODEL,
+            forceSignal
           );
 
     return jsonResponse({
@@ -251,6 +254,7 @@ async function handleCallbackQuery(cb, env, ctx) {
       category: detected.category,
       mode: resolveEffectiveMode(rawMode, env),
       strictRr: false,
+      forceSignal: true,
     };
     await runAnalysisAndReply(chatId, cmd, env, ctx, group);
     return;
@@ -267,6 +271,7 @@ async function handleCallbackQuery(cb, env, ctx) {
       category: detected.category,
       mode: resolveEffectiveMode(rawMode, env),
       strictRr: false,
+      forceSignal: true,
     };
     await runAnalysisAndReply(chatId, cmd, env, ctx, group);
     return;
@@ -282,13 +287,14 @@ async function handleCallbackQuery(cb, env, ctx) {
 
 async function runAnalysisAndReply(chatId, cmd, env, ctx, group = "major") {
   const effectiveMode = resolveEffectiveMode(cmd.mode, env);
+  const forceSignal = cmd.forceSignal !== false;
   const marketData = await fetchCascadeBarConfig(cmd.symbol, env.TWELVEDATA_API_KEY, ctx, {
     mode: effectiveMode,
   });
   const baseDraft = computeDeterministicDraft(cmd.symbol, cmd.category, marketData);
   const finalDraft =
     effectiveMode === "rule"
-      ? computeRuleOnlySignal(baseDraft, cmd.strictRr)
+      ? computeRuleOnlySignal(baseDraft, cmd.strictRr, forceSignal)
       : await computeAiDraft(
           cmd.symbol,
           baseDraft,
@@ -296,7 +302,8 @@ async function runAnalysisAndReply(chatId, cmd, env, ctx, group = "major") {
           env.GEMINI_API_KEY,
           effectiveMode,
           cmd.strictRr,
-          env.GEMINI_MODEL
+          env.GEMINI_MODEL,
+          forceSignal
         );
 
   const formatted = formatSignalMessage({ ...finalDraft, modeUsed: effectiveMode }, cmd.strictRr);
@@ -347,13 +354,14 @@ function normalizeMode(raw) {
 
 function parseTelegramAnalysisCommand(text, env = null) {
   const strictRr = /--strict-rr\b/i.test(text);
+  const noForce = /--no-force\b/i.test(text);
   const explicitRule = /^\/rule\b/i.test(text) || /--rule\b/i.test(text);
   const mode = resolveEffectiveMode(explicitRule ? "rule" : "ai", env);
 
   const cleaned = text
     .replace(/^\/(cek|rule)\b/i, "")
     .replace(/^\/([a-z0-9/]+)(?:@[a-z0-9_]+)?/i, "$1")
-    .replace(/--(rule|max|chunks|strict-rr)\b/gi, "")
+    .replace(/--(rule|max|chunks|strict-rr|no-force)\b/gi, "")
     .trim();
 
   const tokens = cleaned.split(/\s+/).filter(Boolean);
@@ -366,6 +374,7 @@ function parseTelegramAnalysisCommand(text, env = null) {
     category: detected.category,
     mode,
     strictRr,
+    forceSignal: !noForce,
   };
 }
 
@@ -473,6 +482,7 @@ function buildTimeframeMetrics(candles, fallbackPrice) {
       maxSpan: 0,
       swingHigh: fallbackPrice,
       swingLow: fallbackPrice,
+      lastClose: fallbackPrice,
       bars: candles?.length || 0,
     };
   }
@@ -514,6 +524,7 @@ function buildTimeframeMetrics(candles, fallbackPrice) {
     maxSpan,
     swingHigh: Number.isFinite(maxHigh) ? maxHigh : fallbackPrice,
     swingLow: Number.isFinite(minLow) ? minLow : fallbackPrice,
+    lastClose: Number.isFinite(last) ? last : fallbackPrice,
     bars: candles.length,
   };
 }
@@ -528,9 +539,13 @@ function computeDeterministicDraft(symbol, category, marketData) {
     symbol,
     category,
     referencePrice: ref,
+    ref1D: m1D.lastClose,
+    ref4H: m4H.lastClose,
+    ref1H: m1H.lastClose,
     signal: "WAIT",
     orderType: "NONE",
     source: "RULE",
+    forcedSignal: false,
     entry: null,
     sl: null,
     tp1: null,
@@ -565,34 +580,92 @@ function computeRiskReward(draft) {
   };
 }
 
-function computeRuleOnlySignal(baseDraft, strictRr = false) {
-  const ref = baseDraft.referencePrice;
-  const atr = baseDraft.atr1h || baseDraft.atr4h || baseDraft.atr1d || 0;
+function computeRuleOnlySignal(baseDraft, strictRr = false, forceSignal = true) {
+  const candidatesTf = [
+    {
+      tf: "1D",
+      struct: baseDraft.struct1D,
+      atr: baseDraft.atr1d,
+      ref: baseDraft.ref1D || baseDraft.referencePrice,
+      move: baseDraft.maxMove1D,
+    },
+    {
+      tf: "4H",
+      struct: baseDraft.struct4H,
+      atr: baseDraft.atr4h,
+      ref: baseDraft.ref4H || baseDraft.referencePrice,
+      move: baseDraft.maxMove4H,
+    },
+    {
+      tf: "1H",
+      struct: baseDraft.struct1H,
+      atr: baseDraft.atr1h,
+      ref: baseDraft.ref1H || baseDraft.referencePrice,
+      move: baseDraft.maxMove1H,
+    },
+  ];
+
+  let score = 0;
+  for (const item of candidatesTf) {
+    if (item.struct === "BULLISH") score += 1;
+    else if (item.struct === "BEARISH") score -= 1;
+  }
+
+  const anchor = candidatesTf.find((x) => x.atr > 0 && x.ref > 0) || candidatesTf[2];
+  const ref = anchor?.ref || baseDraft.referencePrice || 0;
+  const atr =
+    anchor?.atr ||
+    baseDraft.atr1h ||
+    baseDraft.atr4h ||
+    baseDraft.atr1d ||
+    (ref ? ref * 0.002 : 0);
+
   if (!ref || !atr) {
-    return { ...baseDraft, signal: "WAIT", source: "RULE_ONLY", validationReason: "Data OHLC kurang" };
+    return {
+      ...baseDraft,
+      signal: "WAIT",
+      orderType: "NONE",
+      source: "RULE_ONLY",
+      forcedSignal: false,
+      validationReason: "Data OHLC kosong",
+    };
   }
 
   let signal = "WAIT";
+  let forcedSignal = false;
+  let ruleReason = `Skor independen 1D/4H/1H=${score}.`;
+
+  if (score > 0) {
+    signal = "BUY LIMIT";
+    ruleReason = `Independen BULLISH (skor ${score}: 1D=${baseDraft.struct1D}, 4H=${baseDraft.struct4H}, 1H=${baseDraft.struct1H}).`;
+  } else if (score < 0) {
+    signal = "SELL LIMIT";
+    ruleReason = `Independen BEARISH (skor ${score}: 1D=${baseDraft.struct1D}, 4H=${baseDraft.struct4H}, 1H=${baseDraft.struct1H}).`;
+  } else if (forceSignal) {
+    const mid =
+      anchor?.move?.swingHigh != null && anchor?.move?.swingLow != null
+        ? (anchor.move.swingHigh + anchor.move.swingLow) / 2
+        : ref;
+    signal = ref <= mid ? "BUY LIMIT" : "SELL LIMIT";
+    forcedSignal = true;
+    ruleReason = `[FORCED] 1D/4H/1H netral (skor 0) -> paksa ${signal} dari posisi range (${anchor.tf}).`;
+  }
+
   let entry = null;
   let sl = null;
   let tp1 = null;
   let tp2 = null;
-  let ruleReason = "Menunggu konfirmasi struktur 1D, 4H, dan 1H.";
 
-  if (baseDraft.struct1D === "BEARISH") {
-    signal = "SELL LIMIT";
+  if (signal === "SELL LIMIT") {
     entry = Number((ref + atr * 0.7).toFixed(5));
     sl = Number((entry + atr * 1.2).toFixed(5));
     tp1 = Number((entry - atr * 0.95).toFixed(5));
     tp2 = Number((entry - atr * 2.8).toFixed(5));
-    ruleReason = "Resistance 1H/4H selaras bias 1D (BEARISH).";
-  } else if (baseDraft.struct1D === "BULLISH") {
-    signal = "BUY LIMIT";
+  } else if (signal === "BUY LIMIT") {
     entry = Number((ref - atr * 0.7).toFixed(5));
     sl = Number((entry - atr * 1.2).toFixed(5));
     tp1 = Number((entry + atr * 0.95).toFixed(5));
     tp2 = Number((entry + atr * 2.8).toFixed(5));
-    ruleReason = "Support 1H/4H selaras bias 1D (BULLISH).";
   }
 
   const candidate = {
@@ -600,6 +673,7 @@ function computeRuleOnlySignal(baseDraft, strictRr = false) {
     signal,
     orderType: signal === "WAIT" ? "NONE" : signal,
     source: "RULE_ONLY",
+    forcedSignal,
     entry,
     sl,
     tp1,
@@ -608,19 +682,19 @@ function computeRuleOnlySignal(baseDraft, strictRr = false) {
   };
   candidate.rr = computeRiskReward(candidate);
 
-  if (strictRr && signal !== "WAIT") {
-    const rr1 = candidate.rr.tp1 ?? 0;
-    if (rr1 < RR_POLICY.minRR1) {
-      return {
-        ...candidate,
-        signal: "WAIT",
-        orderType: "NONE",
-        validationReason: `R:R TP1 ${rr1.toFixed(2)} < ${RR_POLICY.minRR1}`,
-      };
-    }
+  if (strictRr && signal !== "WAIT" && (candidate.rr.tp1 ?? 0) < RR_POLICY.minRR1) {
+    return {
+      ...candidate,
+      signal: "WAIT",
+      orderType: "NONE",
+      validationReason: `R:R TP1 ${(candidate.rr.tp1 ?? 0).toFixed(2)} < ${RR_POLICY.minRR1}`,
+    };
   }
 
-  return { ...candidate, validationReason: "Rule deterministic OK (manual)" };
+  return {
+    ...candidate,
+    validationReason: forcedSignal ? "Rule paksa sinyal aktif" : "Rule independen OK",
+  };
 }
 
 function validateAiDraftNoRR(candidate, spans) {
@@ -647,6 +721,7 @@ function finalizeDraftWithRR(baseDraft, candidate, check, strictRr) {
       signal: "WAIT",
       orderType: "NONE",
       source: "RULE",
+      forcedSignal: false,
       rr,
       validationReason: `Strict R:R gagal (${(rr.tp1 ?? 0).toFixed(2)})`,
       ruleReason: `${candidate.ruleReason} (WAIT: R:R di bawah batas)`,
@@ -656,7 +731,7 @@ function finalizeDraftWithRR(baseDraft, candidate, check, strictRr) {
     ...candidate,
     orderType: candidate.signal === "WAIT" ? "NONE" : candidate.signal,
     rr,
-    validationReason: check.reason,
+    validationReason: candidate.forcedSignal ? "AI paksa sinyal aktif" : check.reason,
   };
 }
 
@@ -667,18 +742,28 @@ async function computeAiDraft(
   apiKey,
   mode = "ai",
   strictRr = false,
-  modelName = DEFAULT_GEMINI_MODEL
+  modelName = DEFAULT_GEMINI_MODEL,
+  forceSignal = true
 ) {
   if (normalizeMode(mode) === "rule" || !apiKey) {
-    return computeRuleOnlySignal(baseDraft, strictRr);
+    return computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
   }
 
   const model = String(modelName || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
   const cfg = getBarConfig(mode);
+  const allNeutral =
+    baseDraft.struct1D === "NEUTRAL" &&
+    baseDraft.struct4H === "NEUTRAL" &&
+    baseDraft.struct1H === "NEUTRAL";
+
   const promptPayload = {
     symbol,
     referencePrice: marketData.referencePrice,
-    orderInstruction: "Gunakan BUY LIMIT, SELL LIMIT, atau WAIT tanpa filter R:R.",
+    refs: { d1: baseDraft.ref1D, h4: baseDraft.ref4H, h1: baseDraft.ref1H },
+    forceSignalWhenNeutral: forceSignal && allNeutral,
+    orderInstruction: forceSignal
+      ? "Evaluasi 1D, 4H, dan 1H secara independen. Jika semuanya netral, tetap pilih BUY LIMIT atau SELL LIMIT terbaik berdasarkan posisi harga terhadap range dan set forced=true."
+      : "Gunakan BUY LIMIT, SELL LIMIT, atau WAIT tanpa filter R:R.",
     barsUsed: {
       d1: marketData.d1?.candles?.length || 0,
       h4: marketData.h4?.candles?.length || 0,
@@ -702,7 +787,7 @@ async function computeAiDraft(
           {
             text:
               "Analisis 1D, 4H, dan 1H secara independen. Balas JSON saja: " +
-              '{"signal":"BUY LIMIT|SELL LIMIT|WAIT","entry":number|null,"sl":number|null,"tp1":number|null,"tp2":number|null,"reason":"string"}\n' +
+              '{"signal":"BUY LIMIT|SELL LIMIT|WAIT","forced":boolean,"entry":number|null,"sl":number|null,"tp1":number|null,"tp2":number|null,"reason":"string"}\n' +
               JSON.stringify(promptPayload),
           },
         ],
@@ -723,7 +808,7 @@ async function computeAiDraft(
     });
 
     if (!res.ok) {
-      const fallback = computeRuleOnlySignal(baseDraft, strictRr);
+      const fallback = computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
       return {
         ...fallback,
         validationReason: `Gemini HTTP ${res.status} (${model})`,
@@ -735,14 +820,18 @@ async function computeAiDraft(
     const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
     const parsed = JSON.parse(rawText);
 
+    const isForced = Boolean(parsed.forced) || (forceSignal && allNeutral && parsed.signal !== "WAIT");
     const candidate = {
       ...baseDraft,
       signal: parsed.signal || "WAIT",
+      forcedSignal: isForced,
       entry: parsed.entry != null ? Number(parsed.entry) : null,
       sl: parsed.sl != null ? Number(parsed.sl) : null,
       tp1: parsed.tp1 != null ? Number(parsed.tp1) : null,
       tp2: parsed.tp2 != null ? Number(parsed.tp2) : null,
-      ruleReason: parsed.reason || baseDraft.ruleReason,
+      ruleReason: isForced
+        ? `[FORCED] ${parsed.reason || baseDraft.ruleReason}`
+        : parsed.reason || baseDraft.ruleReason,
       source: "AI",
     };
 
@@ -750,20 +839,19 @@ async function computeAiDraft(
       maxSpan1H: baseDraft.maxMove1H?.maxSpan,
     });
     if (!check.valid) {
-      return {
-        ...baseDraft,
-        signal: "WAIT",
-        orderType: "NONE",
-        source: "RULE",
-        rr: computeRiskReward(candidate),
-        validationReason: check.reason,
-        ruleReason: `${candidate.ruleReason} (WAIT: ${check.reason})`,
-      };
+      return computeRuleOnlySignal(
+        {
+          ...baseDraft,
+          ruleReason: `${candidate.ruleReason} (Fallback rule: ${check.reason})`,
+        },
+        strictRr,
+        forceSignal
+      );
     }
 
     return finalizeDraftWithRR(baseDraft, candidate, check, strictRr);
   } catch {
-    const fallback = computeRuleOnlySignal(baseDraft, strictRr);
+    const fallback = computeRuleOnlySignal(baseDraft, strictRr, forceSignal);
     return {
       ...fallback,
       validationReason: `Gemini error (${model})`,
@@ -774,14 +862,15 @@ async function computeAiDraft(
 
 function formatSignalMessage(draft, strictRr = false) {
   const labelCat = draft.category === "commodity" ? "Komoditas" : "Forex";
+  const forcedTag = draft.forcedSignal ? " [FORCED]" : "";
   const fmt = (n) => (typeof n === "number" && Number.isFinite(n) ? String(n) : "-");
   const lines = [
-    `*${draft.symbol} (${labelCat}) — ${draft.signal}*`,
-    `Mode: ${draft.source}${draft.modeUsed === "rule" ? " (manual)" : ""}${strictRr ? " (strict-rr)" : ""}`,
-    `Ref: \`${fmt(draft.referencePrice)}\``,
-    `1D: ATR \`${fmt(draft.atr1d)}\` (${draft.vol1D?.regime}) | Span \`${fmt(draft.maxMove1D?.maxSpan)}\` (${draft.maxMove1D?.bars || 0} bar)`,
-    `4H: ATR \`${fmt(draft.atr4h)}\` (${draft.vol4H?.regime}) | Span \`${fmt(draft.maxMove4H?.maxSpan)}\` (${draft.maxMove4H?.bars || 0} bar)`,
-    `1H: ATR \`${fmt(draft.atr1h)}\` (${draft.vol1H?.regime}) | Span \`${fmt(draft.maxMove1H?.maxSpan)}\` (${draft.maxMove1H?.bars || 0} bar)`,
+    `*${draft.symbol} (${labelCat}) — ${draft.signal}${forcedTag}*`,
+    `Mode: ${draft.source}${draft.modeUsed === "rule" ? " (manual)" : ""}${draft.forcedSignal ? " (forced)" : ""}${strictRr ? " (strict-rr)" : ""}`,
+    `Ref: \`${fmt(draft.referencePrice)}\` (1D \`${fmt(draft.ref1D)}\` | 4H \`${fmt(draft.ref4H)}\` | 1H \`${fmt(draft.ref1H)}\`)`,
+    `1D: ATR \`${fmt(draft.atr1d)}\` (${draft.vol1D?.regime}, ${draft.struct1D}) | Span \`${fmt(draft.maxMove1D?.maxSpan)}\` (${draft.maxMove1D?.bars || 0} bar)`,
+    `4H: ATR \`${fmt(draft.atr4h)}\` (${draft.vol4H?.regime}, ${draft.struct4H}) | Span \`${fmt(draft.maxMove4H?.maxSpan)}\` (${draft.maxMove4H?.bars || 0} bar)`,
+    `1H: ATR \`${fmt(draft.atr1h)}\` (${draft.vol1H?.regime}, ${draft.struct1H}) | Span \`${fmt(draft.maxMove1H?.maxSpan)}\` (${draft.maxMove1H?.bars || 0} bar)`,
   ];
 
   if (draft.signal !== "WAIT") {
