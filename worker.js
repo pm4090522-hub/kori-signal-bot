@@ -3,7 +3,7 @@ const LIST_LABELS = {
   2: "Komoditas & Logam",
   3: "Kripto",
   4: "Forex Minor",
-  5: "Pasangan Silang",
+  5: "Cross Pair",
   6: "Indeks",
   7: "Pasangan Tambahan",
 };
@@ -19,7 +19,7 @@ const LISTS = {
 };
 
 const FOREX_GROUPS = {
-  jurusan: [
+  major: [
     "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF",
     "AUD/USD", "USD/CAD", "NZD/USD",
   ],
@@ -28,7 +28,7 @@ const FOREX_GROUPS = {
     "GBP/AUD", "GBP/CAD", "GBP/NZD", "AUD/CAD",
     "AUD/NZD", "CAD/JPY", "CHF/JPY", "NZD/JPY",
   ],
-  silang: [
+  cross: [
     "EUR/JPY", "GBP/JPY", "AUD/JPY", "EUR/CHF",
     "GBP/CHF", "AUD/CHF", "CAD/CHF", "EUR/SGD",
     "USD/SGD", "USD/IDR",
@@ -42,61 +42,44 @@ const GEMINI_MODELS = [
   "gemini-1.5-flash",
 ];
 
-const WINDOW_4M_MS = 4 * 30 * 24 * 60 * 60 * 1000;
-
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-};
-
-ekspor default {
+export default {
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-
-    jika (metode permintaan === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    if (request.method !== "POST") {
+      return new Response("Kori-signal-bot active", { status: 200 });
     }
 
-    jika (url.pathname === "/api/analyze" && request.method === "POST") {
-      kembalikan handleWebAnalyze(request, env, ctx);
-    }
-
-    jika (request.method !== "POST") {
-      return new Response("Kori-signal-bot aktif", { status: 200 });
-    }
-
-    jika (env.WEBHOOK_SECRET) {
+    if (env.WEBHOOK_SECRET) {
       const secret = request.headers.get("x-telegram-bot-api-secret-token");
-      jika (secret !== env.WEBHOOK_SECRET) {
-        return new Response("Tidak Diizinkan", { status: 401 });
+      if (secret !== env.WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
       }
     }
 
-    mari perbarui;
-    coba {
-      perbarui = tunggu permintaan.json();
+    let update;
+    try {
+      update = await request.json();
     } catch {
       return new Response("Bad Request", { status: 400 });
     }
 
-    jika (update?.callback_query) {
+    // 1. Handle Inline Keyboard callback_query
+    if (update?.callback_query) {
       const cq = update.callback_query;
       const chatId = String(cq.message?.chat?.id || "");
       const messageId = cq.message?.message_id;
       const data = String(cq.data || "");
 
-      jika (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) {
-        menunggu jawabanCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id, "Akses ditolak");
-        kembalikan respons baru ("OK", { status: 200 });
+      if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) {
+        await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id, "Akses ditolak");
+        return new Response("OK", { status: 200 });
       }
 
-      jika (data === "noop") {
+      if (data === "noop") {
         await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id);
-        kembalikan respons baru ("OK", { status: 200 });
+        return new Response("OK", { status: 200 });
       }
 
-      jika (data.startsWith("grp:")) {
+      if (data.startsWith("grp:")) {
         const [, group = "major", pageStr = "0"] = data.split(":");
         const page = Number(pageStr) || 0;
         await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id);
@@ -104,13 +87,13 @@ ekspor default {
           env.TELEGRAM_BOT_TOKEN,
           chatId,
           messageId,
-          `Pilih pasangan Forex (${group.toUpperCase()}):`,
+          `Pilih pair Forex (${group.toUpperCase()}):`,
           buildForexKeyboard(group, page)
         );
-        kembalikan respons baru ("OK", { status: 200 });
+        return new Response("OK", { status: 200 });
       }
 
-      jika (data.startsWith("fx:")) {
+      if (data.startsWith("fx:")) {
         const [, rawSymbol, group = "major", pageStr = "0"] = data.split(":");
         const page = Number(pageStr) || 0;
         const symbol = normalizeSymbol(rawSymbol);
@@ -121,62 +104,63 @@ ekspor default {
         );
 
         const signalText = await evaluateSymbolSignal(symbol, env, ctx);
-        tunggu kirim Telegram(
+        await sendTelegram(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
           signalText,
           buildSignalActionKeyboard(symbol, group, page)
         );
-        kembalikan respons baru ("OK", { status: 200 });
+        return new Response("OK", { status: 200 });
       }
 
       await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id);
-      kembalikan respons baru ("OK", { status: 200 });
+      return new Response("OK", { status: 200 });
     }
 
+    // 2. Handle pesan teks / perintah
     const msg = update?.message;
-    jika (!msg?.text) {
-      kembalikan respons baru ("OK", { status: 200 });
+    if (!msg?.text) {
+      return new Response("OK", { status: 200 });
     }
 
     const chatId = String(msg.chat.id);
-    jika (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) {
-      kembalikan respons baru ("OK", { status: 200 });
+    if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) {
+      return new Response("OK", { status: 200 });
     }
 
     const text = msg.text.trim();
 
-    jika (teks === "/forex" || teks dimulai dengan("/forex")) {
-      tunggu kirim Telegram(
+    if (text === "/forex" || text.startsWith("/forex ")) {
+      await sendTelegram(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        "Pilih pasangan Forex (UTAMA):",
+        "Pilih pair Forex (MAJOR):",
         buildForexKeyboard("major", 0)
       );
-      kembalikan respons baru ("OK", { status: 200 });
+      return new Response("OK", { status: 200 });
     }
 
-    if (teks === "/daftar" || text.startsWith("/daftar ")) {
+    if (text === "/daftar" || text.startsWith("/daftar ")) {
       const lines = Object.entries(LIST_LABELS).map(
         ([k, v]) => `${k}. ${v} (${(LISTS[k] || []).join(", ")})`
       );
-      tunggu kirim Telegram(
+      await sendTelegram(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
         `Daftar Kategori:\n${lines.join("\n")}`
       );
-      kembalikan respons baru ("OK", { status: 200 });
+      return new Response("OK", { status: 200 });
     }
 
-    jika (teks === "/cek" || teks dimulai dengan("/cek ")) {
+    if (text === "/cek" || text.startsWith("/cek ")) {
       const arg = text.replace(/^\/cek\s*/i, "").trim();
       const parts = arg.split(/\s+/).filter(Boolean);
 
-      misalkan kucing = 1;
-      misalkan requestedPasangan = null;
+      let cat = 1;
+      let requestedPair = null;
 
-      jika (panjang bagian === 0) {
-        kucing = 1;
+      if (parts.length === 0) {
+        cat = 1;
       } else if (/^[1-7]$/.test(parts[0])) {
         cat = Number(parts[0]);
         requestedPair = parts[1] || null;
@@ -188,148 +172,84 @@ ekspor default {
       const targetSymbol = normalizeSymbol(requestedPair) || defaultSymbols[0];
 
       const signalText = await evaluateSymbolSignal(targetSymbol, env, ctx, cat);
-      tunggu kirim Telegram(
+      await sendTelegram(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
         signalText,
         buildSignalActionKeyboard(targetSymbol, "major", 0)
       );
-      kembalikan respons baru ("OK", { status: 200 });
+      return new Response("OK", { status: 200 });
     }
 
-    tunggu kirim Telegram(
+    await sendTelegram(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       "Perintah tersedia: /forex, /daftar, atau /cek <1-7> [PAIR]"
     );
-    kembalikan respons baru ("OK", { status: 200 });
+    return new Response("OK", { status: 200 });
   },
 };
 
-fungsi asinkron handleWebAnalyze(request, env, ctx) {
-  let body;
-  coba {
-    isi = tunggu permintaan.json();
-  } catch {
-    return Response.json(
-      { error: "Payload JSON tidak valid" },
-      { status: 400, header: CORS_HEADERS }
-    );
-  }
-
-  const symbol = normalizeSymbol(body?.symbol || "EUR/USD");
-  jika (!symbol) {
-    return Response.json(
-      { error: "Simbol tidak valid" },
-      { status: 400, header: CORS_HEADERS }
-    );
-  }
-
-  const category = inferCategoryFromSymbol(symbol, Number(body?.category) || null);
-  const style = String(body?.style || "Adaptive Limit Order (4M -> 1D, 4H, 1H)");
-  const notes = String(body?.notes || "").trim();
-
-  const marketData = await fetch4MonthCascadeOHLC(
-    simbol,
-    env.TWELVEDATA_API_KEY,
-    ctx
-  );
-
-  jika (!marketData.hasCandles) {
-    return Response.json(
-      { kesalahan: marketData.error || "Data OHLC tidak tersedia" },
-      { status: 502, header: CORS_HEADERS }
-    );
-  }
-
-  const draft = await computeAiDraft(
-    simbol,
-    kategori,
-    marketData,
-    env.GEMINI_API_KEY,
-    env,
-    gaya,
-    catatan
-  );
-  const markdown = await buildOhlcTerminalMarkdown(
-    draf,
-    marketData,
-    gaya,
-    catatan,
-    lingkungan
-  );
-
-  return Response.json(
-    { simbol, draf, markdown },
-    { status: 200, header: CORS_HEADERS }
-  );
-}
-
-fungsi inferCategoryFromSymbol(symbol, explicitCat = null) {
-  jika (explicitCat && LIST_LABELS[explicitCat]) kembalikan explicitCat;
-  jika (
+function inferCategoryFromSymbol(symbol, explicitCat = null) {
+  if (explicitCat && LIST_LABELS[explicitCat]) return explicitCat;
+  if (
     symbol.startsWith("BTC") ||
     symbol.startsWith("ETH") ||
     symbol.startsWith("SOL") ||
     symbol.startsWith("BNB")
   ) {
-    kembalikan 3;
+    return 3;
   }
-  jika (
+  if (
     symbol.startsWith("XAG") ||
     symbol.startsWith("WTI") ||
     symbol.startsWith("XBR") ||
     symbol.startsWith("XNG")
   ) {
-    kembalikan 2;
+    return 2;
   }
-  jika (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) kembalikan 6;
-  Jika (FOREX_GROUPS.major.includes(symbol)) kembalikan 1;
-  jika (FOREX_GROUPS.minor.includes(symbol)) kembalikan 4;
-  jika (FOREX_GROUPS.cross.includes(symbol)) kembalikan 5;
-  kembalikan 1;
+  if (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) return 6;
+  if (FOREX_GROUPS.major.includes(symbol)) return 1;
+  if (FOREX_GROUPS.minor.includes(symbol)) return 4;
+  if (FOREX_GROUPS.cross.includes(symbol)) return 5;
+  return 1;
 }
 
-fungsi asinkron evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
+async function evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
   const cat = inferCategoryFromSymbol(symbol, explicitCat);
-  const marketData = await fetch4MonthCascadeOHLC(
-    simbol,
+  const marketData = await fetchMultiTimeframeOHLC(
+    symbol,
     env.TWELVEDATA_API_KEY,
     ctx
   );
 
-  jika (!marketData.hasValidData) {
-    kembalikan `📊 ${symbol} (AI 4M OHLC) | Data pasar tidak tersedia (${
-      marketData.kesalahan || "cek simbol/kunci API Dua BelasData"
-    }). Signal tidak dipublikasikan.`;
+  if (!marketData.hasValidData) {
+    return `📊 ${symbol} (Adaptive S/R) | Data pasar tidak tersedia (${
+      marketData.error || "cek simbol/API key TwelveData"
+    }). Signal tidak diterbitkan.`;
   }
 
-  const draft = await computeAiDraft(
-    simbol,
-    kucing,
-    marketData,
-    env.GEMINI_API_KEY,
-    env,
-    "Perintah Batas Adaptif (4M -> 1D, 4H, 1H)",
-    ""
-  );
-  return buildHybridSignalMessage(draft);
+  const draft = computeDeterministicDraft(symbol, cat, marketData);
+  return buildHybridSignalMessage(draft, marketData, env.GEMINI_API_KEY, env);
 }
 
-fungsi buildForexKeyboard(grup = "major", halaman = 0, ukuran halaman = 8) {
+function buildForexKeyboard(group = "major", page = 0, pageSize = 8) {
   const list = FOREX_GROUPS[group] || FOREX_GROUPS.major;
   const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
-  const safePage = Math.min(Math.max(0, halaman), totalPages - 1);
-  const irisan = daftar.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const slice = list.slice(safePage * pageSize, (safePage + 1) * pageSize);
 
   const rows = [];
-  untuk (misalkan i = 0; i < panjang irisan; i += 2) {
-    const baris = [
-      { text: slice[i], callback_data: `fx:${slice[i]}:${group}:${safePage}` },
+  for (let i = 0; i < slice.length; i += 2) {
+    const row = [
+      {
+        text: slice[i],
+        callback_data: `fx:${slice[i]}:${group}:${safePage}`,
+      },
     ];
-    jika (irisan[i + 1]) {
+    if (slice[i + 1]) {
       row.push({
-        teks: irisan[i + 1],
+        text: slice[i + 1],
         callback_data: `fx:${slice[i + 1]}:${group}:${safePage}`,
       });
     }
@@ -337,135 +257,103 @@ fungsi buildForexKeyboard(grup = "major", halaman = 0, ukuran halaman = 8) {
   }
 
   rows.push([
-    { text: group === "major" ? "• Major" : "Major", callback_data: "grp:major:0" },
-    { text: group === "minor" ? "• Minor" : "Minor", callback_data: "grp:minor:0" },
-    { text: group === "cross" ? "• Cross" : "Cross", callback_data: "grp:cross:0" },
+    {
+      text: group === "major" ? "• Major" : "Major",
+      callback_data: "grp:major:0",
+    },
+    {
+      text: group === "minor" ? "• Minor" : "Minor",
+      callback_data: "grp:minor:0",
+    },
+    {
+      text: group === "cross" ? "• Cross" : "Cross",
+      callback_data: "grp:cross:0",
+    },
   ]);
 
-  konstanta nav = [];
-  jika (safePage > 0) {
-    nav.push({ text: "« Sebelumnya", callback_data: `grp:${group}:${safePage - 1}` });
+  const nav = [];
+  if (safePage > 0) {
+    nav.push({
+      text: "« Prev",
+      callback_data: `grp:${group}:${safePage - 1}`,
+    });
   }
   nav.push({ text: `${safePage + 1}/${totalPages}`, callback_data: "noop" });
-  if (Halaman Aman < totalHalaman - 1) {
-    nav.push({ text: "Berikutnya »", callback_data: `grp:${group}:${safePage + 1}` });
+  if (safePage < totalPages - 1) {
+    nav.push({
+      text: "Next »",
+      callback_data: `grp:${group}:${safePage + 1}`,
+    });
   }
   rows.push(nav);
 
-  kembalikan { inline_keyboard: baris };
+  return { inline_keyboard: rows };
 }
 
-fungsi buildSignalActionKeyboard(simbol, grup = "major", halaman = 0) {
-  kembalikan {
+function buildSignalActionKeyboard(symbol, group = "major", page = 0) {
+  return {
     inline_keyboard: [
       [
-        { text: `🔄 Segarkan ${symbol}`, callback_data: `fx:${symbol}:${group}:${page}` },
+        {
+          text: `🔄 Refresh ${symbol}`,
+          callback_data: `fx:${symbol}:${group}:${page}`,
+        },
         { text: "📋 Menu Forex", callback_data: `grp:${group}:${page}` },
       ],
     ],
   };
 }
 
-fungsi normalizeSymbol(raw) {
+function normalizeSymbol(raw) {
   const cleaned = String(raw || "")
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9/]/g, "");
-  jika (!dibersihkan) kembalikan null;
-  jika (cleaned.includes("/")) kembalikan cleaned;
-  Jika (cleaned.length === 6) kembalikan `${cleaned.slice(0, 3)}/${cleaned.slice(3)}`;
+  if (!cleaned) return null;
+  if (cleaned.includes("/")) return cleaned;
+  if (cleaned.length === 6) return `${cleaned.slice(0, 3)}/${cleaned.slice(3)}`;
   return cleaned;
 }
 
-fungsi decimalsForSymbol(symbol, refPrice) {
-  Jika (symbol.includes("JPY") || symbol.includes("IDR")) maka kembalikan 2;
-  Jika (symbol.startsWith("XAU") || symbol.startsWith("XAG")) kembalikan 2;
-  jika (
+function decimalsForSymbol(symbol, refPrice) {
+  if (symbol.includes("JPY") || symbol.includes("IDR")) return 2;
+  if (symbol.startsWith("XAU") || symbol.startsWith("XAG")) return 2;
+  if (
     symbol.startsWith("BTC") ||
     symbol.startsWith("ETH") ||
     symbol.startsWith("SOL") ||
     symbol.startsWith("BNB")
   ) {
-    kembalikan 2;
+    return 2;
   }
-  jika (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) kembalikan 2;
-  Jika (tipe refPrice === "number" && refPrice >= 100) kembalikan 2;
-  kembalikan 5;
+  if (["SPX", "NDX", "DJI", "IXIC"].includes(symbol)) return 2;
+  if (typeof refPrice === "number" && refPrice >= 100) return 2;
+  return 5;
 }
 
-fungsi fmt(val, decimals) {
-  Jika (val === null || val === undefined || !Number.isFinite(val)) kembalikan "Tidak tersedia";
+function fmt(val, decimals) {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "N/A";
   return Number(val).toFixed(decimals);
 }
 
-fungsi toEpochMs(dt) {
-  const normalized = String(dt || "").trim().replace(" ", "T");
-  const t = Date.parse(normalized);
-  kembalikan Number.isFinite(t) ? t : 0;
-}
-
-fungsi sortAsc(candles) {
-  kembalikan [...(lilin || [])].urutkan(
-    (a, b) => toEpochMs(a.datetime) - toEpochMs(b.datetime)
-  );
-}
-
-fungsi slice4MonthsAsc(candles) {
-  const sorted = sortAsc(candles);
-  jika (!sorted.length) kembalikan [];
-  const latestMs = toEpochMs(sorted[sorted.length - 1].datetime) || Date.now();
-  konstanta cutoff = latestMs - WINDOW_4M_MS;
-  const inWindow = sorted.filter((c) => toEpochMs(c.datetime) >= cutoff);
-  kembalikan inWindow.length ? inWindow : sorted;
-}
-
-fungsi groupMonthsAsc(candles1D, maxMonths = 4) {
-  const win = slice4MonthsAsc(candles1D);
-  const buckets = new Map();
-  untuk (konstanta c dari kemenangan) {
-    const key = String(c.datetime || "").slice(0, 7);
-    jika (!/^\d{4}-\d{2}$/.test(key)) lanjutkan;
-    jika (!buckets.has(key)) {
-      buckets.set(key, {
-        bulan: kunci,
-        buka: c.buka,
-        tinggi: c.tinggi,
-        rendah: c.rendah,
-        tutup: c.tutup,
-        volume: c.volume || 0,
-        bar: 1,
-      });
-    } else {
-      const b = buckets.get(key);
-      b.tinggi = Math.maks(b.tinggi, c.tinggi);
-      b.low = Math.min(b.low, c.low);
-      b.tutup = c.tutup;
-      b.volume += c.volume || 0;
-      b.bars += 1;
-    }
-  }
-  return Array.from(buckets.values()).slice(-maxMonths);
-}
-
-fungsi asinkron fetchTimeSeries(simbol, interval, ukuran output, apiKey, ctx = null) {
-  const ttlSeconds =
-    interval === "1 hari" ? 3600 : interval === "4 jam" ? 1200 : 300;
+async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null) {
+  const ttlSeconds = interval === "4h" ? 1200 : 300;
   const cacheKeyUrl = `https://cache.kori-bot.local/ts?symbol=${encodeURIComponent(
-    simbol
+    symbol
   )}&interval=${encodeURIComponent(interval)}&outputsize=${outputsize}`;
   const cache = typeof caches !== "undefined" ? caches.default : null;
 
-  jika (cache) {
-    coba {
+  if (cache) {
+    try {
       const cached = await cache.match(new Request(cacheKeyUrl));
-      jika (di-cache) {
+      if (cached) {
         const parsed = await cached.json();
-        jika (parsed?.ok && Array.isArray(parsed.candles)) {
+        if (parsed?.ok && Array.isArray(parsed.candles)) {
           return parsed;
         }
       }
     } catch {
-      // kesalahan abaikan baca cache
+      // abaikan error baca cache
     }
   }
 
@@ -476,195 +364,120 @@ fungsi asinkron fetchTimeSeries(simbol, interval, ukuran output, apiKey, ctx = n
     `&outputsize=${outputsize}` +
     `&apikey=${encodeURIComponent(apiKey)}`;
 
-  coba {
+  try {
     const res = await fetch(url);
-    jika (!res.ok) {
-      kembalikan { ok: false, error: `HTTP ${res.status}`, candles: [] };
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}`, candles: [] };
     }
 
     const data = await res.json();
-    jika (
+    if (
       data?.status === "error" ||
       !Array.isArray(data?.values) ||
       data.values.length === 0
     ) {
-      kembalikan {
+      return {
         ok: false,
         error: data?.message || "Data time_series kosong",
-        lilin: [],
+        candles: [],
       };
     }
 
-    const candles = sortAsc(
-      data.values
-        .slice(0, outputsize)
-        .map((v) => ({
-          datetime: v.datetime,
-          open: Number(v.open),
-          tinggi: Angka (sangat tinggi),
-          rendah: Angka (sangat rendah),
-          tutup: Number(v.close),
-          volume: v.volume !== tidak terdefinisi ? Angka(v.volume) : null,
-        }))
-        .filter(
-          (c) =>
-            Number.isFinite(c.open) &&
-            Number.isFinite(c.high) &&
-            Number.isFinite(c.low) &&
-            Number.isFinite(c.close)
-        )
-    );
+    const candles = data.values
+      .slice(0, outputsize)
+      .reverse()
+      .map((v) => ({
+        datetime: v.datetime,
+        open: Number(v.open),
+        high: Number(v.high),
+        low: Number(v.low),
+        close: Number(v.close),
+        volume: v.volume !== undefined ? Number(v.volume) : null,
+      }))
+      .filter(
+        (c) =>
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close)
+      );
 
     const result = {
       ok: candles.length > 0,
       error: candles.length ? null : "OHLC tidak valid",
-      lilin,
+      candles,
     };
 
-    jika (cache && hasil.ok) {
+    if (cache && result.ok) {
       const cacheRes = new Response(JSON.stringify(result), {
-        header: {
+        headers: {
           "Content-Type": "application/json",
           "Cache-Control": `public, max-age=${ttlSeconds}`,
         },
       });
       const putPromise = cache.put(new Request(cacheKeyUrl), cacheRes);
-      jika (ctx?.waitUntil) ctx.waitUntil(putPromise);
+      if (ctx?.waitUntil) ctx.waitUntil(putPromise);
       else await putPromise;
     }
 
-    kembalikan hasil;
-  } tangkap (kesalahan) {
-    kembalikan { ok: false, error: err?.message || "Kesalahan jaringan", candles: [] };
+    return result;
+  } catch (err) {
+    return { ok: false, error: err?.message || "Network error", candles: [] };
   }
 }
 
-fungsi asinkron fetch4MonthCascadeOHLC(simbol, apiKey, ctx = null) {
-  jika (!apiKey) {
-    kembalikan {
-      simbol,
-      hasValidData: false,
-      hasCandles: false,
-      error: "TWELVEDATA_API_KEY belum terisi",
-      d1: { ok: false, candles: [] },
-      h4: { ok: false, candles: [] },
-      h1: { oke: salah, lilin: [] },
-      MonthlySummary: [],
-      referencePrice: null,
-    };
-  }
-
-  const [d1Raw, h4Raw, h1Raw] = await Promise.all([
-    fetchTimeSeries(symbol, "1day", 140, apiKey, ctx),
-    fetchTimeSeries(symbol, "4h", 320, apiKey, ctx),
-    fetchTimeSeries(symbol, "1h", 480, apiKey, ctx),
-  ]);
-
-  const d1 = slice4MonthsAsc(d1Raw.candles || []);
-  const h4 = slice4MonthsAsc(h4Raw.candles || []);
-  const h1 = slice4MonthsAsc(h1Raw.candles || []);
-  const monthlySummary = groupMonthsAsc(d1, 4);
-
-  biarkan fallbackQuote = null;
-  biarkan quoteOk = false;
-  jika (!d1.length && !h4.length && !h1.length) {
-    coba {
-      const qRes = await fetch(
-        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
-          simbol
-        )}&apikey=${encodeURIComponent(apiKey)}`
-      );
-      jika (qRes.ok) {
-        const q = await qRes.json();
-        const price = Number(q?.close ?? q?.price);
-        jika (Number.isFinite(price) && !q?.code) {
-          quoteOk = true;
-          fallbackQuote = { harga };
-        }
-      }
-    } catch {
-      // kutipan cadangan kesalahan baikan
-    }
-  }
-
-  const referencePrice =
-    h1[h1.length - 1]?.tutup ??
-    h4[h4.length - 1]?.tutup ??
-    d1[d1.length - 1]?.tutup ??
-    fallbackQuote?.price ??
-    null;
-
-  const hasCandles = d1.length > 0 || h4.length > 0 || h1.length > 0;
-
-  kembalikan {
-    simbol,
-    hasValidData: hasCandles || quoteOk,
-    hasCandles,
-    usedFallbackQuote: !hasCandles && quoteOk,
-    error:
-      hasCandles || quoteOk
-        ? null
-        : [d1Raw.error, h4Raw.error, h1Raw.error].filter(Boolean).join(" | "),
-    d1: { ...d1Raw, lilin: d1 },
-    h4: { ...h4Raw, candles: h4 },
-    h1: { ...h1Raw, candles: h1 },
-    Ringkasan Bulanan,
-    Harga referensi,
-  };
-}
-
-fungsi calcATR(candles, period = 14) {
-  Jika (!Array.isArray(candles) || candles.length < 2) kembalikan null;
+function calcATR(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length < 2) return null;
   const trs = [];
-  untuk (misalkan i = 1; i < candles.length; i++) {
-    konstanta saat ini = lilin[i];
+  for (let i = 1; i < candles.length; i++) {
+    const curr = candles[i];
     const prevClose = candles[i - 1].close;
-    konstanta tr = Math.max(
+    const tr = Math.max(
       curr.high - curr.low,
       Math.abs(curr.high - prevClose),
       Math.abs(curr.low - prevClose)
     );
     trs.push(tr);
   }
-  const slice = trs.slice(-periode);
-  kembalikan slice.reduce((a, b) => a + b, 0) / slice.length;
+  const slice = trs.slice(-period);
+  return slice.reduce((a, b) => a + b, 0) / slice.length;
 }
 
-fungsi computeVolatilityRegime(candles, fallbackPrice) {
+function computeVolatilityRegime(candles, fallbackPrice) {
   const atrRecent = calcATR(candles, 7);
   const atrBaseline = calcATR(candles, 21);
   const atr = atrRecent ?? atrBaseline ?? fallbackPrice * 0.005;
 
-  jika (!atrRecent || !atrBaseline || atrBaseline <= 0) {
-    kembalikan { rezim: "NORMAL", rasio: 1.0, atr };
+  if (!atrRecent || !atrBaseline || atrBaseline <= 0) {
+    return { regime: "NORMAL", ratio: 1.0, atr };
   }
 
   const ratio = atrRecent / atrBaseline;
-  jika (rasio < 0,85) kembalikan { rezim: "RENDAH", rasio, atr };
-  jika (rasio > 1,35) kembalikan { rezim: "TINGGI", rasio, atr };
-  kembalikan { rezim: "NORMAL", rasio, atr };
+  if (ratio < 0.85) return { regime: "LOW", ratio, atr };
+  if (ratio > 1.35) return { regime: "HIGH", ratio, atr };
+  return { regime: "NORMAL", ratio, atr };
 }
 
-fungsi getAssetProfile(kategori) {
-  jika (kategori === 3) {
-    kembalikan { distMult: 1.18, entryOffset: 0.22, slOffset: 0.12 };
+function getAssetProfile(category) {
+  if (category === 3) {
+    return { distMult: 1.18, entryOffset: 0.22, slOffset: 0.12 };
   }
-  jika (kategori === 2 || kategori === 6) {
-    kembalikan { distMult: 1.1, entryOffset: 0.18, slOffset: 0.06 };
+  if (category === 2 || category === 6) {
+    return { distMult: 1.1, entryOffset: 0.18, slOffset: 0.06 };
   }
-  kembalikan { distMult: 1.0, entryOffset: 0.15, slOffset: 0.0 };
+  return { distMult: 1.0, entryOffset: 0.15, slOffset: 0.0 };
 }
 
-fungsi getAdaptiveParams(kategori, rezim, rasio) {
+function getAdaptiveParams(category, regime, ratio) {
   const asset = getAssetProfile(category);
   const base =
-    rezim === "RENDAH"
-      ? { batasMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3 }
-      : rezim === "TINGGI"
-        ? { batasMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1 }
-        : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65 };
+    regime === "LOW"
+      ? { limitMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3, minRR: 1.2 }
+      : regime === "HIGH"
+        ? { limitMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1, minRR: 1.35 }
+        : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65, minRR: 1.25 };
 
-  const rasioClamp = Math.min(1.4, Math.max(0.75, rasio || 1));
+  const ratioClamp = Math.min(1.4, Math.max(0.75, ratio || 1));
   const slBuf = Number(
     ((base.slBuf + asset.slOffset) * Math.sqrt(ratioClamp)).toFixed(2)
   );
@@ -673,35 +486,36 @@ fungsi getAdaptiveParams(kategori, rezim, rasio) {
     Math.max(tp1Mult + 0.75, base.tp2Mult * (0.9 + ratioClamp * 0.1)).toFixed(2)
   );
 
-  kembalikan {
+  return {
     maxLimitMult: Number((base.limitMult * asset.distMult).toFixed(2)),
     entryBuf: Number((slBuf * 0.25 + asset.entryOffset).toFixed(2)),
     slBuf,
     tp1Mult,
     tp2Mult,
+    minRR: base.minRR,
   };
 }
 
-fungsi extractSwings(candles) {
-  konstanta tinggi = [];
-  konstanta rendah = [];
-  untuk (misalkan i = 1; i < candles.length - 1; i++) {
-    jika (
-      lilin[i].tinggi >= lilin[i - 1].tinggi &&
-      lilin[i].tinggi >= lilin[i + 1].tinggi
+function extractSwings(candles) {
+  const highs = [];
+  const lows = [];
+  for (let i = 1; i < candles.length - 1; i++) {
+    if (
+      candles[i].high >= candles[i - 1].high &&
+      candles[i].high >= candles[i + 1].high
     ) {
       highs.push(candles[i].high);
     }
-    jika (
-      lilin[i].rendah <= lilin[i - 1].rendah &&
-      lilin[i].rendah <= lilin[i + 1].rendah
+    if (
+      candles[i].low <= candles[i - 1].low &&
+      candles[i].low <= candles[i + 1].low
     ) {
       lows.push(candles[i].low);
     }
   }
   const allHighs = candles.map((c) => c.high);
   const allLows = candles.map((c) => c.low);
-  kembalikan {
+  return {
     lastSwingHigh: highs.length ? highs[highs.length - 1] : Math.max(...allHighs),
     lastSwingLow: lows.length ? lows[lows.length - 1] : Math.min(...allLows),
     rangeHigh: Math.max(...allHighs),
@@ -709,11 +523,11 @@ fungsi extractSwings(candles) {
   };
 }
 
-fungsi analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
-  jika (!Array.isArray(candles) || candles.length < 4) {
-    kembalikan {
-      rezim,
-      structureState: "TIDAK CUKUP",
+function analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
+  if (!Array.isArray(candles) || candles.length < 4) {
+    return {
+      regime,
+      structureState: "INSUFFICIENT",
       supportScore: 0,
       resistanceScore: 0,
       anchoredSupport: null,
@@ -725,60 +539,68 @@ fungsi analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
 
   const safeAtr = atr && atr > 0 ? atr : 1;
   const minBodyRatio =
-    rezim === "TINGGI" ? 0,45 : rezim === "RENDAH" ? 0,55 : 0,5;
+    regime === "HIGH" ? 0.45 : regime === "LOW" ? 0.55 : 0.5;
   const spikeThreshold =
-    rezim === "TINGGI" ? 2,4 : rezim === "RENDAH" ? 1,8 : 2,1;
+    regime === "HIGH" ? 2.4 : regime === "LOW" ? 1.8 : 2.1;
 
   const enriched = candles.map((c) => {
-    konstanta rentang = Math.max(c.tinggi - c.rendah, 1e-9);
+    const range = Math.max(c.high - c.low, 1e-9);
     const body = Math.abs(c.close - c.open);
     const upperWick = c.high - Math.max(c.open, c.close);
     const lowerWick = Math.min(c.open, c.close) - c.low;
-    kembalikan {
+    return {
       ...c,
-      rentang,
+      range,
       bodyRatio: body / range,
       upperWickRatio: upperWick / range,
       lowerWickRatio: lowerWick / range,
-      rangeAtr: rentang / safeAtr,
-      isBull: c.tutup > c.buka,
+      rangeAtr: range / safeAtr,
+      isBull: c.close > c.open,
       isBear: c.close < c.open,
-      isSpike: rentang / safeAtr >= spikeThreshold,
+      isSpike: range / safeAtr >= spikeThreshold,
     };
   });
 
-  konstanta terbaru = diperkaya.irisan(-12);
+  const recent = enriched.slice(-12);
   const spikeCount = recent.filter((c) => c.isSpike).length;
   const wickNoiseRatio = Number((spikeCount / recent.length).toFixed(2));
 
   const pivotLows = [];
   const pivotHighs = [];
-  untuk (misalkan i = 1; i < enriched.length - 1; i++) {
-    konstanta prev = diperkaya[i - 1];
-    konstanta saat ini = diperkaya[i];
-    konstanta berikutnya = diperkaya[i + 1];
+  for (let i = 1; i < enriched.length - 1; i++) {
+    const prev = enriched[i - 1];
+    const curr = enriched[i];
+    const next = enriched[i + 1];
 
-    jika (curr.low <= prev.low && curr.low <= next.low) {
+    if (curr.low <= prev.low && curr.low <= next.low) {
       const anchor =
-        rezim === "TINGGI" && curr.isSpike
+        regime === "HIGH" && curr.isSpike
           ? Math.min(curr.open, curr.close)
           : curr.low;
-      pivotLows.push({ price: anchor, lowerWickRatio: curr.lowerWickRatio, idx: i });
+      pivotLows.push({
+        price: anchor,
+        lowerWickRatio: curr.lowerWickRatio,
+        idx: i,
+      });
     }
-    jika (nilai tertinggi saat ini >= nilai tertinggi sebelumnya && nilai tertinggi saat ini >= nilai tertinggi berikutnya) {
+    if (curr.high >= prev.high && curr.high >= next.high) {
       const anchor =
-        rezim === "TINGGI" && curr.isSpike
+        regime === "HIGH" && curr.isSpike
           ? Math.max(curr.open, curr.close)
           : curr.high;
-      pivotHighs.push({ price: anchor, upperWickRatio: curr.upperWickRatio, idx: i });
+      pivotHighs.push({
+        price: anchor,
+        upperWickRatio: curr.upperWickRatio,
+        idx: i,
+      });
     }
   }
 
   const clusterTolerance =
     safeAtr * (regime === "HIGH" ? 0.65 : regime === "LOW" ? 0.35 : 0.45);
 
-  const scoreCluster = (pivot, isSupport) => {
-    Jika (!pivots.length) kembalikan { harga: null, skor: 0 };
+  const scoreCluster = (pivots, isSupport) => {
+    if (!pivots.length) return { price: null, score: 0 };
     const latest = pivots[pivots.length - 1];
     const touches = pivots.filter(
       (p) => Math.abs(p.price - latest.price) <= clusterTolerance
@@ -789,7 +611,7 @@ fungsi analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
     );
     const score = Number((touches.length * 1.2 + wickBonus).toFixed(2));
     const avgPrice = touches.reduce((s, p) => s + p.price, 0) / touches.length;
-    kembalikan { harga: harga rata-rata, skor };
+    return { price: avgPrice, score };
   };
 
   const sup = scoreCluster(pivotLows, true);
@@ -800,24 +622,24 @@ fungsi analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
   const isEngulfingBull =
     last.isBull && prev.isBear && last.close > prev.open && last.open < prev.close;
   const isEngulfingBear =
-    terakhir adalah Bear && sebelumnya adalah Bull && terakhir ditutup < sebelumnya dibuka && terakhir dibuka > sebelumnya ditutup;
+    last.isBear && prev.isBull && last.close < prev.open && last.open > prev.close;
 
   let lastImpulse = "RANGE";
-  jika (isEngulfingBull || (last.isBull && last.bodyRatio >= minBodyRatio)) {
+  if (isEngulfingBull || (last.isBull && last.bodyRatio >= minBodyRatio)) {
     lastImpulse = "BULL_IMPULSE";
-  } jika tidak (
+  } else if (
     isEngulfingBear ||
     (last.isBear && last.bodyRatio >= minBodyRatio)
   ) {
     lastImpulse = "BEAR_IMPULSE";
   }
 
-  biarkan structureState = "SEIMBANG";
-  jika (sup.score >= res.score + 0.8) structureState = "SUPPORT_HEAVY";
-  jika (res.score >= sup.score + 0.8) structureState = "RESISTANCE_HEAVY";
+  let structureState = "BALANCED";
+  if (sup.score >= res.score + 0.8) structureState = "SUPPORT_HEAVY";
+  else if (res.score >= sup.score + 0.8) structureState = "RESISTANCE_HEAVY";
 
-  kembalikan {
-    rezim,
+  return {
+    regime,
     structureState,
     supportScore: sup.score,
     resistanceScore: res.score,
@@ -828,444 +650,493 @@ fungsi analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
   };
 }
 
-fungsi computeDeterministicDraft(simbol, kategori, marketData) {
+async function fetchMultiTimeframeOHLC(symbol, apiKey, ctx = null) {
+  if (!apiKey) {
+    return {
+      symbol,
+      hasValidData: false,
+      hasCandles: false,
+      error: "TWELVEDATA_API_KEY belum diisi",
+      h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
+      h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
+      referencePrice: null,
+    };
+  }
+
+  const [h4, h1] = await Promise.all([
+    fetchTimeSeries(symbol, "4h", 24, apiKey, ctx),
+    fetchTimeSeries(symbol, "1h", 36, apiKey, ctx),
+  ]);
+
+  let fallbackQuote = null;
+  let quoteOk = false;
+
+  if (!h4.ok || !h1.ok) {
+    try {
+      const qRes = await fetch(
+        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
+          symbol
+        )}&apikey=${encodeURIComponent(apiKey)}`
+      );
+      if (qRes.ok) {
+        const q = await qRes.json();
+        const price = Number(q?.close ?? q?.price);
+        if (Number.isFinite(price) && !q?.code) {
+          quoteOk = true;
+          fallbackQuote = { price };
+        }
+      }
+    } catch {
+      // abaikan error fallback quote
+    }
+  }
+
+  const lastH1 = h1.candles[h1.candles.length - 1];
+  const lastH4 = h4.candles[h4.candles.length - 1];
+  const referencePrice =
+    lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
+  const hasCandles = h4.ok || h1.ok;
+
+  return {
+    symbol,
+    hasValidData: hasCandles || quoteOk,
+    hasCandles,
+    error: !(hasCandles || quoteOk)
+      ? [h4.error, h1.error].filter(Boolean).join(" | ")
+      : null,
+    h4,
+    h1,
+    referencePrice,
+    usedFallbackQuote: !hasCandles && quoteOk,
+  };
+}
+
+function computeDeterministicDraft(symbol, category, marketData) {
   const label = LIST_LABELS[category] || "Utama";
-  const d1Candles = marketData.d1?.candles || [];
   const h4Candles = marketData.h4?.candles || [];
   const h1Candles = marketData.h1?.candles || [];
 
-  konstanta harga = marketData.referencePrice;
-  konstanta desimal = desimalUntukSimbol(simbol, harga);
+  const price = marketData.referencePrice;
+  const decimals = decimalsForSymbol(symbol, price);
 
-  const vol = computeVolatilityRegime(h1Candles.length ? h1Candles : d1Candles, price);
+  const vol = computeVolatilityRegime(h1Candles, price);
   const adaptive = getAdaptiveParams(category, vol.regime, vol.ratio);
-  konstanta atr1h = vol.atr;
+  const atr1h = vol.atr;
 
   const struct1H = analyzeAdaptiveCandleStructure(h1Candles, atr1h, vol.regime);
-  const struct4H = analyzeAdaptiveCandleStructure(h4Candles, atr1h * 1.8, vol.regime);
-  const struct1D = analyzeAdaptiveCandleStructure(d1Candles, atr1h * 4.5, vol.regime);
+  const struct4H = analyzeAdaptiveCandleStructure(
+    h4Candles,
+    atr1h * 1.8,
+    vol.regime
+  );
 
-  const swingsSource = h4Candles.length >= 3 ? h4Candles : d1Candles;
-  const swings = swingsSource.length >= 3 ? extractSwings(swingsSource) : null;
+  const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
+  const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
+
+  const rawSupport = Math.min(
+    h1Swings?.lastSwingLow ?? price,
+    h4Swings?.lastSwingLow ?? price
+  );
+  const rawResistance = Math.max(
+    h1Swings?.lastSwingHigh ?? price,
+    h4Swings?.lastSwingHigh ?? price
+  );
 
   const supportZone =
-    struct1H.anchoredSupport ?? swings?.lastSwingLow ?? price;
+    struct1H.anchoredSupport !== null
+      ? (rawSupport + struct1H.anchoredSupport) / 2
+      : rawSupport;
   const resistanceZone =
-    struct1H.anchoredResistance ?? swings?.lastSwingHigh ?? price;
+    struct1H.anchoredResistance !== null
+      ? (rawResistance + struct1H.anchoredResistance) / 2
+      : rawResistance;
 
-  kembalikan {
-    simbol,
-    kategori,
+  const maxLimitDistance = atr1h * adaptive.maxLimitMult;
+  const distToSupport = price - supportZone;
+  const distToResistance = resistanceZone - price;
+
+  const supportValid = distToSupport > 0 && distToSupport <= maxLimitDistance;
+  const resistanceValid =
+    distToResistance > 0 && distToResistance <= maxLimitDistance;
+
+  let chosenSide = null;
+  if (!marketData.hasCandles) {
+    chosenSide = null;
+  } else if (supportValid && resistanceValid) {
+    const supCost = distToSupport / atr1h - struct1H.supportScore * 0.15;
+    const resCost = distToResistance / atr1h - struct1H.resistanceScore * 0.15;
+    chosenSide = supCost <= resCost ? "BUY" : "SELL";
+  } else if (supportValid) {
+    chosenSide = "BUY";
+  } else if (resistanceValid) {
+    chosenSide = "SELL";
+  }
+
+  let signal = "WAIT";
+  let orderType = "NONE";
+  let entry = null;
+  let sl = null;
+  let tp1 = null;
+  let tp2 = null;
+  let rr = null;
+  let ruleReason = !marketData.hasCandles
+    ? "Data candle OHLC tidak tersedia (hanya quote fallback); WAIT demi keamanan."
+    : `Rejim ${vol.regime} (${vol.ratio.toFixed(
+        2
+      )}x): harga di luar batas limit ${adaptive.maxLimitMult}x ATR (S:${fmt(
+        supportZone,
+        decimals
+      )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(atr1h, decimals)}).`;
+
+  if (chosenSide === "BUY") {
+    const candidateEntry = Number(
+      (supportZone + atr1h * adaptive.entryBuf).toFixed(decimals)
+    );
+    const candidateSl = Number(
+      (supportZone - atr1h * adaptive.slBuf).toFixed(decimals)
+    );
+    const risk = candidateEntry - candidateSl;
+
+    if (risk > 0) {
+      const structTp1 =
+        resistanceZone > candidateEntry + risk * adaptive.minRR
+          ? resistanceZone - atr1h * 0.1
+          : candidateEntry + risk * adaptive.tp1Mult;
+      const candidateTp1 = Number(
+        Math.max(candidateEntry + risk * adaptive.minRR, structTp1).toFixed(
+          decimals
+        )
+      );
+      const candidateTp2 = Number(
+        Math.max(
+          candidateTp1 + risk * 0.65,
+          candidateEntry + risk * adaptive.tp2Mult
+        ).toFixed(decimals)
+      );
+      const calcRr = (candidateTp1 - candidateEntry) / risk;
+
+      if (
+        candidateSl < candidateEntry &&
+        candidateEntry < candidateTp1 &&
+        candidateTp1 < candidateTp2 &&
+        calcRr >= adaptive.minRR
+      ) {
+        signal = "BUY LIMIT";
+        orderType = "LIMIT";
+        entry = candidateEntry;
+        sl = candidateSl;
+        tp1 = candidateTp1;
+        tp2 = candidateTp2;
+        rr = Number(calcRr.toFixed(2));
+        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
+          2
+        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): BUY LIMIT di support ${fmt(
+          supportZone,
+          decimals
+        )}.`;
+      } else {
+        ruleReason = `BUY LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`;
+      }
+    }
+  } else if (chosenSide === "SELL") {
+    const candidateEntry = Number(
+      (resistanceZone - atr1h * adaptive.entryBuf).toFixed(decimals)
+    );
+    const candidateSl = Number(
+      (resistanceZone + atr1h * adaptive.slBuf).toFixed(decimals)
+    );
+    const risk = candidateSl - candidateEntry;
+
+    if (risk > 0) {
+      const structTp1 =
+        supportZone < candidateEntry - risk * adaptive.minRR
+          ? supportZone + atr1h * 0.1
+          : candidateEntry - risk * adaptive.tp1Mult;
+      const candidateTp1 = Number(
+        Math.min(candidateEntry - risk * adaptive.minRR, structTp1).toFixed(
+          decimals
+        )
+      );
+      const candidateTp2 = Number(
+        Math.min(
+          candidateTp1 - risk * 0.65,
+          candidateEntry - risk * adaptive.tp2Mult
+        ).toFixed(decimals)
+      );
+      const calcRr = (candidateEntry - candidateTp1) / risk;
+
+      if (
+        candidateTp2 < candidateTp1 &&
+        candidateTp1 < candidateEntry &&
+        candidateEntry < candidateSl &&
+        calcRr >= adaptive.minRR
+      ) {
+        signal = "SELL LIMIT";
+        orderType = "LIMIT";
+        entry = candidateEntry;
+        sl = candidateSl;
+        tp1 = candidateTp1;
+        tp2 = candidateTp2;
+        rr = Number(calcRr.toFixed(2));
+        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
+          2
+        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): SELL LIMIT di resistance ${fmt(
+          resistanceZone,
+          decimals
+        )}.`;
+      } else {
+        ruleReason = `SELL LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`;
+      }
+    }
+  }
+
+  return {
+    symbol,
+    category,
     categoryLabel: label,
-    desimal,
+    decimals,
     volRegime: vol.regime,
     volRatio: Number(vol.ratio.toFixed(2)),
-    adaptiveParams: adaptif,
+    adaptiveParams: adaptive,
     struct1H,
     struct4H,
-    struct1D,
-    harga,
+    price,
     supportZone,
     resistanceZone,
     atr1h,
-    sinyal: "TUNGGU",
-    orderType: "NONE",
-    entri: null,
-    sl: null,
-    tp1: null,
-    tp2: null,
-    rr: null,
-    ruleReason: "Menunggu konfirmasi AI dari struktur 4M -> 1D -> 4H -> 1H.",
-    sumber: "RULE",
+    signal,
+    orderType,
+    entry,
+    sl,
+    tp1,
+    tp2,
+    rr,
+    ruleReason,
     usedFallbackQuote: Boolean(marketData.usedFallbackQuote),
   };
 }
 
-fungsi validateAiDraftNoRR(draft, decimals) {
-  jika (!draft || typeof draft !== "object") kembalikan null;
-
-  const signal = String(draft.signal || "WAIT").toUpperCase();
-  konstanta pembulatan = (n) =>
-    tipe n === "angka" && Angka.adalahTerbatas(n)
-      ? Number(n.toFixed(decimals))
-      : null;
-
-  jika (sinyal === "TUNGGU") {
-    kembalikan {
-      sinyal: "TUNGGU",
-      orderType: "NONE",
-      entri: null,
-      sl: null,
-      tp1: null,
-      tp2: null,
-      alasan: String(
-        draft.alasan || "Strukturnya belum jelas, tunggu retest."
-      ).slice(0, 240),
-    };
-  }
-
-  const entry = round(Number(draft.entry));
-  const sl = round(Number(draft.sl));
-  const tp1 = round(Number(draft.tp1));
-  const tp2 = round(Number(draft.tp2));
-
-  jika ([entri, sl, tp1, tp2].some((v) => v === null)) kembalikan null;
-
-  jika (sinyal === "BATAS BELI") {
-    jika (!(sl < entry && entry < tp1 && tp1 < tp2)) kembalikan null;
-    kembalikan {
-      sinyal: "BATAS BELI",
-      orderType: "LIMIT",
-      entri,
-      sl,
-      tp1,
-      tp2,
-      alasan: String(
-        draft.alasan || "BELI LIMIT dari pembacaan OHLC AI."
-      ).slice(0, 240),
-    };
-  }
-
-  jika (sinyal === "BATAS JUAL") {
-    Jika (!(tp2 < tp1 && tp1 < entry && entry < sl)) kembalikan null;
-    kembalikan {
-      sinyal: "BATAS JUAL",
-      orderType: "LIMIT",
-      entri,
-      sl,
-      tp1,
-      tp2,
-      alasan: String(
-        draft.alasan || "SELL LIMIT dari pembacaan OHLC AI."
-      ).slice(0, 240),
-    };
-  }
-
-  kembalikan null;
-}
-
-fungsi asinkron computeAiDraft(
-  simbol,
-  kategori,
-  marketData,
-  apiKey,
-  env = {},
-  style =",
-  catatan ="
-) {
-  const label = LIST_LABELS[category] || "Utama";
-  konstanta harga = marketData.referencePrice;
-  konstanta desimal = desimalUntukSimbol(simbol, harga);
-  const baseDraft = computeDeterministicDraft(symbol, category, marketData);
-
-  jika (!apiKey || !marketData.hasCandles) {
-    kembalikan { ...baseDraft, sumber: "ATURAN" };
-  }
-
-  const formatOhlcLine = (c) =>
-    `${c.datetime} O:${fmt(c.open, decimals)} H:${fmt(c.high, decimals)} L:${fmt(
-      c.low,
-      desimal
-    )} C:${fmt(c.close, decimals)}`;
-
-  const monthBlock = (marketData.monthlySummary || [])
-    .peta(
-      (m) =>
-        `${m.month} (${m.bars}d) O:${fmt(m.open, decimals)} H:${fmt(
-          m.tinggi,
-          desimal
-        )} L:${fmt(m.low, decimals)} C:${fmt(m.close, decimals)}`
-    )
-    .join("\n");
-
-  const d1Block = (marketData.d1?.candles || [])
-    .slice(-12)
-    .map(formatOhlcLine)
-    .join("\n");
-
-  const h4Block = (marketData.h4?.candles || [])
-    .slice(-12)
-    .map(formatOhlcLine)
-    .join("\n");
-
-  const h1Block = (marketData.h1?.candles || [])
-    .slice(-16)
-    .map(formatOhlcLine)
-    .join("\n");
-
-  konstanta prompt = [
-    "Tentukan rencana limit order dari data OHLC jendela 4 bulan berikut (SEMUA urutan dari terlama ke terbaru). JANGAN hitung atau gunakan R:R.",
-    "Kembalikan HANYA JSON valid dengan format:",
-    '{"signal":"BATAS BELI|BATAS JUAL|TUNGGU","entry":number|null,"sl":number|null,"tp1":number|null,"tp2":number|null,"reason":"string"}',
-    "Aturan urutan: BUY LIMIT -> sl < entry < tp1 < tp2; SELL LIMIT -> tp2 < tp1 < entry < sl; WAIT -> semua level null.",
-    `Simbol: ${simbol} | Harga terakhir: ${fmt(harga, desimal)} | ATR 1 jam: ${fmt(
-      baseDraft.atr1h,
-      desimal
-    )} | Vol: ${baseDraft.volRegime}`,
-    gaya ? `Gaya: ${style}` : "",
-    catatan? `Catatan: ${catatan}` : "",
-    "1. Ringkasan Bulanan (dari 1D, terlama -> terbaru):",
-    monthBlock || "(tidak ada)",
-    "2. Lilin 1D (terlama -> terbaru):",
-    d1Block || "(tidak ada)",
-    "3. Lilin 4H (terlama -> terbaru):",
-    h4Block || "(tidak ada)",
-    "4. Lilin 1H (terlama -> terbaru):",
-    h1Block || "(tidak ada)",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  konstanta model = env.GEMINI_MODEL
-    ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
-    : MODEL_GEMINI;
-
-  untuk (konstanta model dari model) {
-    coba {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model
-        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          metode: "POST",
-          header: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            isi: [{ bagian: [{ teks: perintah }] }],
-            generationConfig: {
-              suhu: 0,2,
-              responseMimeType: "application/json",
-            },
-          }),
-        }
-      );
-      jika (!res.ok) lanjutkan;
-
-      const json = await res.json();
-      const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const parsed = JSON.parse(raw);
-      const checked = validateAiDraftNoRR(parsed, decimals);
-
-      jika (dicentang) {
-        kembalikan {
-          ...baseDraft,
-          simbol,
-          kategori,
-          categoryLabel: label,
-          sinyal: diperiksa.sinyal,
-          orderType: checked.orderType,
-          entri: diperiksa.entri,
-          sl: checked.sl,
-          tp1: diperiksa.tp1,
-          tp2: diperiksa.tp2,
-          rr: null,
-          ruleReason: checked.reason,
-          sumber: `AI (${model})`,
-        };
-      }
-    } catch {
-      // lanjut ke model berikutnya atau fallback
-    }
-  }
-
-  kembalikan {
-    ...baseDraft,
-    rr: null,
-    ruleReason: "AI gagal menghasilkan draft valid; status WAIT.",
-    sumber: "AI_FALLBACK",
-  };
-}
-
-fungsi formatDeterministicBody(draft) {
-  konstanta d = draf.desimal;
+function formatDeterministicBody(draft) {
+  const d = draft.decimals;
   const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
-  konstanta s1 = draf.struktur1H;
-  konstanta s4 = draf.struktur4H;
-  const sD = draft.struct1D;
+  const s1 = draft.struct1H;
+  const s4 = draft.struct4H;
   const lines = [
-    "1. Bias / Struktur Pasar (4M -> 1D -> 4H -> 1H):",
-    ` • 1D: ${sD.structureState} | 4H: ${s4.structureState} | 1H: ${s1.structureState} (${s1.lastImpulse}) | WickNoise: ${s1.wickNoiseRatio}`,
-    ` • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | S: ${fmt(
+    "1. Bias / Struktur Pasar:",
+    `   • Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
+    `   • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | S: ${fmt(
       draft.supportZone,
       d
     )} | R: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
     "2. Sinyal:",
-    ` • ${draft.signal} | Jenis Pesanan: ${orderLabel}`,
-    "3. Titik Masuk, SL, dan TP:",
+    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
+    "3. Titik Entry, SL, dan TP (Adaptive S/R):",
   ];
 
-  jika (draft.signal === "TUNGGU") {
-    line.push(" • Entri: Tunggu tes ulang zona S/R");
-    lines.push(" • Stop Loss (SL): -");
-    lines.push(" • TP1: -");
-    lines.push(" • TP2: -");
+  if (draft.signal === "WAIT") {
+    lines.push("   • Entry: Tunggu retest zona S/R");
+    lines.push("   • Stop Loss (SL): -");
+    lines.push("   • TP1: -");
+    lines.push("   • TP2: -");
   } else {
-    lines.push(` • Entri (${draft.signal}): ${fmt(draft.entry, d)}`);
-    lines.push(` • Stop Loss (SL): ${fmt(draft.sl, d)}`);
-    lines.push(` • TP1: ${fmt(draft.tp1, d)}`);
-    lines.push(` • TP2: ${fmt(draft.tp2, d)}`);
+    lines.push(
+      `   • Entry (${draft.signal}): ${fmt(draft.entry, d)} (buf ${draft.adaptiveParams.entryBuf}x ATR)`
+    );
+    lines.push(
+      `   • Stop Loss (SL): ${fmt(draft.sl, d)} (adaptif ${draft.adaptiveParams.slBuf}x ATR)`
+    );
+    lines.push(
+      `   • TP1: ${fmt(draft.tp1, d)} (adaptif ${draft.adaptiveParams.tp1Mult}x)`
+    );
+    lines.push(
+      `   • TP2: ${fmt(draft.tp2, d)} (adaptif ${draft.adaptiveParams.tp2Mult}x | R:R ~${draft.rr})`
+    );
   }
 
   lines.push("4. Alasan Singkat:");
-  lines.push(` • ${draft.ruleReason}`);
+  lines.push(`   • ${draft.ruleReason}`);
 
-  jika (draft.usedFallbackQuote) {
-    line.push(" • Catatan: Sebagian besar data menggunakan quote fallback.");
+  if (draft.usedFallbackQuote) {
+    lines.push("   • Catatan: Sebagian data memakai quote fallback.");
   }
 
   return lines.join("\n");
 }
 
-fungsi buildHybridSignalMessage(draft) {
-  const body = formatDeterministicBody(draft);
-  const src = draft.source || "ATURAN";
-  kembalikan `📊 ${draft.symbol} | ${draft.volRegime} | Sumber: ${src}\n\n${body}`;
-}
+function validateNarrationAgainstDraft(aiText, draft) {
+  if (!aiText) return false;
+  const upper = aiText.toUpperCase();
 
-fungsi buildFallbackOhlcMarkdown(draf, gaya, catatan) {
-  konstanta d = draf.desimal;
-  const isWait = draft.signal === "TUNGGU";
-  kembali [
-    "## 1. Identifikasi OHLC & Mode",
-    `- **Pasangan:** ${draft.symbol} (${draft.categoryLabel})`,
-    `- **Mode / Gaya:** ${style}`,
-    `- **Sumber:** ${draft.source || "RULE"}`,
-    `- **Harga Terakhir:** ${fmt(draft.price, d)} | **Volatilitas Rejim:** ${draft.volRegime} (${draft.volRatio}x)`,
-    catatan ? `- **Catatan Trader:** ${notes}` : null,
-    "",
-    "## 2. Struktur Lilin & Zona Kunci",
-    `- **1D / 4H / 1H:** ${draft.struct1D.structureState} / ${draft.struct4H.structureState} / ${draft.struct1H.structureState} (${draft.struct1H.lastImpulse})`,
-    `- **Support / Resistance:** ${fmt(draft.supportZone, d)} / ${fmt(draft.resistanceZone, d)} | **ATR 1H:** ${fmt(draft.atr1h, d)}`,
-    "",
-    "## 3. Rencana Limit Order",
-    `- **Sinyal:** ${draft.signal} (${draft.orderType})`,
-    `- **Entri:** ${isWait ? " Tunggu retest zona S/R" : fmt(draft.entry, d)}`,
-    `- **Stop Loss (SL):** ${isWait ? "-" : fmt(draft.sl, d)}`,
-    `- **TP1:** ${isWait ? "-" : fmt(draft.tp1, d)}`,
-    `- **TP2:** ${isWait ? "-" : fmt(draft.tp2, d)}`,
-    "",
-    "## 4. Alasan & Risiko",
-    `- ${draft.ruleReason}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
-fungsi validateOhlcMarkdown(teks, draf) {
-  jika (!teks) kembalikan false;
-  const upper = text.toUpperCase();
-
-  jika (draft.signal === "BELI LIMIT") {
-    Jika (!upper.includes("BATAS BELI") || upper.includes("BATAS JUAL")) kembalikan false;
+  if (draft.signal === "BUY LIMIT") {
+    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
   } else if (draft.signal === "SELL LIMIT") {
-    Jika (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) kembalikan false;
-  } else if (!upper.includes("WAIT")) {
-    kembalikan false;
-  }
-
-  jika (draft.signal !== "TUNGGU") {
-    konstanta d = draf.desimal;
-    untuk (nilai konstan dari [draft.entry, draft.sl, draft.tp1, draft.tp2]) {
-      Jika (!text.includes(fmt(val, d))), kembalikan false;
+    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
+  } else {
+    if (
+      !upper.includes("WAIT") ||
+      upper.includes("BUY LIMIT") ||
+      upper.includes("SELL LIMIT")
+    ) {
+      return false;
     }
   }
-  kembalikan true;
+
+  if (draft.signal !== "WAIT") {
+    const d = draft.decimals;
+    const expected = [
+      fmt(draft.entry, d),
+      fmt(draft.sl, d),
+      fmt(draft.tp1, d),
+      fmt(draft.tp2, d),
+    ];
+    for (const numStr of expected) {
+      if (!aiText.includes(numStr)) return false;
+    }
+  }
+
+  return (
+    aiText.includes("1. Bias") &&
+    aiText.includes("2. Sinyal") &&
+    aiText.includes("3. Titik Entry") &&
+    aiText.includes("4. Alasan Singkat")
+  );
 }
 
-fungsi asinkron buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) {
-  const fallbackMd = buildFallbackOhlcMarkdown(draft, style, notes);
-  jika (!env.GEMINI_API_KEY) mengembalikan fallbackMd;
+async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
+  const deterministicBody = formatDeterministicBody(draft);
+  const baseHeader = `📊 ${draft.symbol} | Adaptive ${draft.volRegime} | Risk 1.0%`;
 
-  konstanta d = draf.desimal;
-  const h1Tail = (marketData.h1?.candles || [])
-    .slice(-8)
-    .peta(
-      (c) =>
-        `${c.datetime} O:${fmt(c.open, d)} H:${fmt(c.high, d)} L:${fmt(
-          c.low,
-          d
-        )} C:${fmt(c.close, d)}`
-    )
-    .join("\n");
+  if (!apiKey) {
+    return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
+  }
 
-  konstanta prompt = [
-    "Susun laporan analisa teknikal OHLC dalam Bahasa Indonesia menggunakan Markdown rapi (tanpa mengarang angka baru dan TANPA menyebut R:R)",
-    "Wajib pertahankan Sinyal, Entry, SL, TP1, dan TP2 sesuai DRAFT TERKUNCI.",
-    "",
-    `DRAFT TERKUNCI: Symbol=${draft.symbol} | Signal=${draft.signal} | OrderType=${draft.orderType} | Entry=${draft.entry ?? "-"} | SL=${draft.sl ?? "-"} | TP1=${draft.tp1 ?? "-"} | TP2=${draft.tp2 ?? "-"} | Regime=${draft.volRegime} (${draft.volRatio}x) | S=${fmt(draft.supportZone, d)} | R=${fmt(draft.resistanceZone, d)} | ATR=${fmt(draft.atr1h, d)}`,
-    `Gaya: ${style}`,
-    catatan? `Catatan: ${catatan}` : "",
-    "8 Lilin 1H Terakhir (terlama -> terbaru):",
-    h1Tail,
-    "",
-    "Gunakan judul: ## 1. Identifikasi OHLC & Mode, ## 2. Struktur Candle & Zona Kunci, ## 3. Rencana Limit Order, ## 4. Alasan & Risiko.",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  konstanta model = env.GEMINI_MODEL
+  const modelList = env.GEMINI_MODEL
     ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
-    : MODEL_GEMINI;
+    : GEMINI_MODELS;
 
-  untuk (konstanta model dari model) {
-    coba {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model
-        )}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-        {
-          metode: "POST",
-          header: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            isi: [{ bagian: [{ teks: perintah }] }],
-            generationConfig: { temperature: 0.15 },
-          }),
-        }
-      );
-      jika (!res.ok) lanjutkan;
+  const d = draft.decimals;
+  const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
+  const s1 = draft.struct1H;
+  const s4 = draft.struct4H;
+  const prompt = [
+    "Tugasmu HANYA menulis narasi singkat untuk draft limit order adaptif-deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
+    "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
+    "",
+    "DRAFT TERKUNCI (READ-ONLY):",
+    `Symbol: ${draft.symbol}`,
+    `Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
+    `Rejim Volatilitas: ${draft.volRegime} (${draft.volRatio}x)`,
+    `Harga terakhir: ${fmt(draft.price, d)}`,
+    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(
+      draft.resistanceZone,
+      d
+    )} | ATR 1H: ${fmt(draft.atr1h, d)}`,
+    `Sinyal: ${draft.signal}`,
+    `Order Type: ${orderLabel}`,
+    `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`,
+    `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
+    `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
+    `TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
+    `Alasan dasar: ${draft.ruleReason}`,
+    "",
+    "FORMAT KELUARAN:",
+    "1. Bias / Struktur Pasar:",
+    "   • ...",
+    "2. Sinyal:",
+    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
+    "3. Titik Entry, SL, dan TP (Adaptive S/R):",
+    `   • Entry (${draft.signal === "WAIT" ? "WAIT" : draft.signal}): ${
+      draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)
+    }`,
+    `   • Stop Loss (SL): ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
+    `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
+    `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
+    "4. Alasan Singkat:",
+    "   • ...",
+  ].join("\n");
+
+  for (const model of modelList) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.1, topP: 0.8 },
+        }),
+      });
+
+      if (!res.ok) {
+        if (res.status !== 404) break;
+        continue;
+      }
+
       const json = await res.json();
-      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-      jika (validateOhlcMarkdown(teks, draf)) kembalikan teks;
+      const rawText =
+        json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+      const cleanBody = rawText
+        .replace(/^📊[^\n]*\n*/i, "")
+        .replace(/\*\*/g, "")
+        .replace(/^\s*\*\s+/gm, "• ")
+        .trim();
+
+      if (validateNarrationAgainstDraft(cleanBody, draft)) {
+        return `${baseHeader} | Source: RULE+AI (${model})\n\n${cleanBody}`;
+      }
     } catch {
-      // lanjut fallback
+      // lanjut fallback model atau RULE
     }
   }
 
-  return fallbackMd;
+  return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
 }
 
-fungsi asinkron kirimTelegram(token, chatId, teks, replyMarkup = null) {
-  jika (!token) kembalikan;
-  const payload = { chat_id: chatId, text: String(text).slice(0, 4000) };
-  jika (replyMarkup) payload.reply_markup = replyMarkup;
+async function sendTelegram(token, chatId, text, replyMarkup = null) {
+  if (!token) return;
+  const payload = {
+    chat_id: chatId,
+    text: String(text).slice(0, 4000),
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
 
   await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    metode: "POST",
-    header: { "Content-Type": "application/json" },
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 }
 
-fungsi asinkron editTelegramMessage(token, chatId, messageId, text, replyMarkup = null) {
-  Jika (!token || !chatId || !messageId) maka kembalikan;
+async function editTelegramMessage(
+  token,
+  chatId,
+  messageId,
+  text,
+  replyMarkup = null
+) {
+  if (!token || !chatId || !messageId) return;
   const payload = {
     chat_id: chatId,
     message_id: messageId,
-    teks: String(teks).irisan(0, 4000),
+    text: String(text).slice(0, 4000),
   };
-  jika (replyMarkup) payload.reply_markup = replyMarkup;
+  if (replyMarkup) payload.reply_markup = replyMarkup;
 
   await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-    metode: "POST",
-    header: { "Content-Type": "application/json" },
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 }
 
-fungsi asinkron answerCallbackQuery(token, callbackQueryId, teks = "") {
-  jika (!token || !callbackQueryId) kembalikan;
+async function answerCallbackQuery(token, callbackQueryId, text = "") {
+  if (!token || !callbackQueryId) return;
   await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
-    metode: "POST",
-    header: { "Content-Type": "application/json" },
-    isi: JSON.stringify({ callback_query_id: callbackQueryId, teks }),
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
   });
 }
