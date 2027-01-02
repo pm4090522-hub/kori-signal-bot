@@ -42,8 +42,24 @@ const GEMINI_MODELS = [
   "gemini-1.5-flash",
 ];
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === "/api/analyze" && request.method === "POST") {
+      return handleWebAnalyze(request, env, ctx);
+    }
+
     if (request.method !== "POST") {
       return new Response("Kori-signal-bot active", { status: 200 });
     }
@@ -62,7 +78,6 @@ export default {
       return new Response("Bad Request", { status: 400 });
     }
 
-    // 1. Handle Inline Keyboard callback_query
     if (update?.callback_query) {
       const cq = update.callback_query;
       const chatId = String(cq.message?.chat?.id || "");
@@ -100,49 +115,7 @@ export default {
         await answerCallbackQuery(
           env.TELEGRAM_BOT_TOKEN,
           cq.id,
-          `Mengecek ${symbol}...`
-        );
-
-        const signalText = await evaluateSymbolSignal(symbol, env, ctx);
-        await sendTelegram(
-          env.TELEGRAM_BOT_TOKEN,
-          chatId,
-          signalText,
-          buildSignalActionKeyboard(symbol, group, page)
-        );
-        return new Response("OK", { status: 200 });
-      }
-
-      await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id);
-      return new Response("OK", { status: 200 });
-    }
-
-    // 2. Handle pesan teks / perintah
-    const msg = update?.message;
-    if (!msg?.text) {
-      return new Response("OK", { status: 200 });
-    }
-
-    const chatId = String(msg.chat.id);
-    if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) {
-      return new Response("OK", { status: 200 });
-    }
-
-    const text = msg.text.trim();
-
-    if (text === "/forex" || text.startsWith("/forex ")) {
-      await sendTelegram(
-        env.TELEGRAM_BOT_TOKEN,
-        chatId,
-        "Pilih pair Forex (MAJOR):",
-        buildForexKeyboard("major", 0)
-      );
-      return new Response("OK", { status: 200 });
-    }
-
-    if (text === "/daftar" || text.startsWith("/daftar ")) {
-      const lines = Object.entries(LIST_LABELS).map(
-        ([k, v]) => `${k}. ${v} (${(LISTS[k] || []).join(", ")})`
+          `Mengecek ${symbol}...` );  const signalText = await evaluateSymbolSignal(symbol, env, ctx); await sendTelegram( env.TELEGRAM_BOT_TOKEN, chatId, signalText, buildSignalActionKeyboard(symbol, group, page) ); return new Response("OK", { status: 200 }); }  await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cq.id); return new Response("OK", { status: 200 }); }  const msg = update?.message; if (!msg?.text) { return new Response("OK", { status: 200 }); }  const chatId = String(msg.chat.id); if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID)) { return new Response("OK", { status: 200 }); }  const text = msg.text.trim();  if (text === "/forex" \vert{}\vert{} text.startsWith("/forex ")) { await sendTelegram( env.TELEGRAM_BOT_TOKEN, chatId, "Pilih pair Forex (MAJOR):", buildForexKeyboard("major", 0) ); return new Response("OK", { status: 200 }); }  if (text === "/daftar" \vert{}\vert{} text.startsWith("/daftar ")) { const lines = Object.entries(LIST_LABELS).map( ([k, v]) => `${k}. ${v} (${(LISTS[k] || []).join(", ")})`
       );
       await sendTelegram(
         env.TELEGRAM_BOT_TOKEN,
@@ -190,6 +163,57 @@ export default {
   },
 };
 
+async function handleWebAnalyze(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json(
+      { error: "Payload JSON tidak valid" },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const symbol = normalizeSymbol(body?.symbol || "EUR/USD");
+  if (!symbol) {
+    return Response.json(
+      { error: "Simbol tidak valid" },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const category = inferCategoryFromSymbol(symbol, Number(body?.category) || null);
+  const style = String(body?.style || "Adaptive Limit Order (4H & 1H)");
+  const notes = String(body?.notes || "").trim();
+
+  const marketData = await fetchMultiTimeframeOHLC(
+    symbol,
+    env.TWELVEDATA_API_KEY,
+    ctx
+  );
+
+  if (!marketData.hasCandles) {
+    return Response.json(
+      { error: marketData.error || "Data OHLC tidak tersedia" },
+      { status: 502, headers: CORS_HEADERS }
+    );
+  }
+
+  const draft = computeDeterministicDraft(symbol, category, marketData);
+  const markdown = await buildOhlcTerminalMarkdown(
+    draft,
+    marketData,
+    style,
+    notes,
+    env
+  );
+
+  return Response.json(
+    { symbol, draft, markdown },
+    { status: 200, headers: CORS_HEADERS }
+  );
+}
+
 function inferCategoryFromSymbol(symbol, explicitCat = null) {
   if (explicitCat && LIST_LABELS[explicitCat]) return explicitCat;
   if (
@@ -224,7 +248,7 @@ async function evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
   );
 
   if (!marketData.hasValidData) {
-    return `📊 ${symbol} (Adaptive S/R) | Data pasar tidak tersedia (${
+    return `📊 ${symbol} (Adaptive S/R) \vert{} Data pasar tidak tersedia (${
       marketData.error || "cek simbol/API key TwelveData"
     }). Signal tidak diterbitkan.`;
   }
@@ -242,48 +266,25 @@ function buildForexKeyboard(group = "major", page = 0, pageSize = 8) {
   const rows = [];
   for (let i = 0; i < slice.length; i += 2) {
     const row = [
-      {
-        text: slice[i],
-        callback_data: `fx:${slice[i]}:${group}:${safePage}`,
-      },
-    ];
-    if (slice[i + 1]) {
-      row.push({
-        text: slice[i + 1],
-        callback_data: `fx:${slice[i + 1]}:${group}:${safePage}`,
+      { text: slice[i], callback_data: `fx:${slice[i]}:${group}:${safePage}` }, ]; if (slice[i + 1]) { row.push({ text: slice[i + 1], callback_data: `fx:${slice[i + 1]}:${group}:${safePage}`,
       });
     }
     rows.push(row);
   }
 
   rows.push([
-    {
-      text: group === "major" ? "• Major" : "Major",
-      callback_data: "grp:major:0",
-    },
-    {
-      text: group === "minor" ? "• Minor" : "Minor",
-      callback_data: "grp:minor:0",
-    },
-    {
-      text: group === "cross" ? "• Cross" : "Cross",
-      callback_data: "grp:cross:0",
-    },
+    { text: group === "major" ? "• Major" : "Major", callback_data: "grp:major:0" },
+    { text: group === "minor" ? "• Minor" : "Minor", callback_data: "grp:minor:0" },
+    { text: group === "cross" ? "• Cross" : "Cross", callback_data: "grp:cross:0" },
   ]);
 
   const nav = [];
   if (safePage > 0) {
-    nav.push({
-      text: "« Prev",
-      callback_data: `grp:${group}:${safePage - 1}`,
-    });
+    nav.push({ text: "« Prev", callback_data: `grp:${group}:${safePage - 1}` });
   }
   nav.push({ text: `${safePage + 1}/${totalPages}`, callback_data: "noop" });
   if (safePage < totalPages - 1) {
-    nav.push({
-      text: "Next »",
-      callback_data: `grp:${group}:${safePage + 1}`,
-    });
+    nav.push({ text: "Next »", callback_data: `grp:${group}:${safePage + 1}` });
   }
   rows.push(nav);
 
@@ -294,10 +295,7 @@ function buildSignalActionKeyboard(symbol, group = "major", page = 0) {
   return {
     inline_keyboard: [
       [
-        {
-          text: `🔄 Refresh ${symbol}`,
-          callback_data: `fx:${symbol}:${group}:${page}`,
-        },
+        { text: `🔄 Refresh ${symbol}`, callback_data: `fx:${symbol}:${group}:${page}` },
         { text: "📋 Menu Forex", callback_data: `grp:${group}:${page}` },
       ],
     ],
@@ -338,36 +336,9 @@ function fmt(val, decimals) {
 
 async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null) {
   const ttlSeconds = interval === "4h" ? 1200 : 300;
-  const cacheKeyUrl = `https://cache.kori-bot.local/ts?symbol=${encodeURIComponent(
-    symbol
-  )}&interval=${encodeURIComponent(interval)}&outputsize=${outputsize}`;
-  const cache = typeof caches !== "undefined" ? caches.default : null;
-
-  if (cache) {
-    try {
-      const cached = await cache.match(new Request(cacheKeyUrl));
-      if (cached) {
-        const parsed = await cached.json();
-        if (parsed?.ok && Array.isArray(parsed.candles)) {
-          return parsed;
-        }
-      }
-    } catch {
-      // abaikan error baca cache
-    }
-  }
-
-  const url =
-    `https://api.twelvedata.com/time_series` +
-    `?symbol=${encodeURIComponent(symbol)}` +
-    `&interval=${encodeURIComponent(interval)}` +
-    `&outputsize=${outputsize}` +
-    `&apikey=${encodeURIComponent(apiKey)}`;
-
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}`, candles: [] };
+  const cacheKeyUrl = `https://cache.kori-bot.local/ts?symbol=${encodeURIComponent( symbol )}&interval=${encodeURIComponent(interval)}&outputsize=${outputsize}`; const cache = typeof caches !== "undefined" ? caches.default : null;  if (cache) { try { const cached = await cache.match(new Request(cacheKeyUrl)); if (cached) { const parsed = await cached.json(); if (parsed?.ok && Array.isArray(parsed.candles)) { return parsed; } } } catch { // abaikan error baca cache } }  const url = `https://api.twelvedata.com/time_series` + `?symbol=${encodeURIComponent(symbol)}` +
+    `&interval=${encodeURIComponent(interval)}` + `&outputsize=${outputsize}` +
+    `&apikey=${encodeURIComponent(apiKey)}`;  try { const res = await fetch(url); if (!res.ok) { return { ok: false, error: `HTTP ${res.status}`, candles: [] };
     }
 
     const data = await res.json();
@@ -412,475 +383,14 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null)
       const cacheRes = new Response(JSON.stringify(result), {
         headers: {
           "Content-Type": "application/json",
-          "Cache-Control": `public, max-age=${ttlSeconds}`,
-        },
-      });
-      const putPromise = cache.put(new Request(cacheKeyUrl), cacheRes);
-      if (ctx?.waitUntil) ctx.waitUntil(putPromise);
-      else await putPromise;
-    }
-
-    return result;
-  } catch (err) {
-    return { ok: false, error: err?.message || "Network error", candles: [] };
-  }
-}
-
-function calcATR(candles, period = 14) {
-  if (!Array.isArray(candles) || candles.length < 2) return null;
-  const trs = [];
-  for (let i = 1; i < candles.length; i++) {
-    const curr = candles[i];
-    const prevClose = candles[i - 1].close;
-    const tr = Math.max(
-      curr.high - curr.low,
-      Math.abs(curr.high - prevClose),
-      Math.abs(curr.low - prevClose)
-    );
-    trs.push(tr);
-  }
-  const slice = trs.slice(-period);
-  return slice.reduce((a, b) => a + b, 0) / slice.length;
-}
-
-function computeVolatilityRegime(candles, fallbackPrice) {
-  const atrRecent = calcATR(candles, 7);
-  const atrBaseline = calcATR(candles, 21);
-  const atr = atrRecent ?? atrBaseline ?? fallbackPrice * 0.005;
-
-  if (!atrRecent || !atrBaseline || atrBaseline <= 0) {
-    return { regime: "NORMAL", ratio: 1.0, atr };
-  }
-
-  const ratio = atrRecent / atrBaseline;
-  if (ratio < 0.85) return { regime: "LOW", ratio, atr };
-  if (ratio > 1.35) return { regime: "HIGH", ratio, atr };
-  return { regime: "NORMAL", ratio, atr };
-}
-
-function getAssetProfile(category) {
-  if (category === 3) {
-    return { distMult: 1.18, entryOffset: 0.22, slOffset: 0.12 };
-  }
-  if (category === 2 || category === 6) {
-    return { distMult: 1.1, entryOffset: 0.18, slOffset: 0.06 };
-  }
-  return { distMult: 1.0, entryOffset: 0.15, slOffset: 0.0 };
-}
-
-function getAdaptiveParams(category, regime, ratio) {
-  const asset = getAssetProfile(category);
-  const base =
-    regime === "LOW"
-      ? { limitMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3, minRR: 1.2 }
-      : regime === "HIGH"
-        ? { limitMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1, minRR: 1.35 }
-        : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65, minRR: 1.25 };
-
-  const ratioClamp = Math.min(1.4, Math.max(0.75, ratio || 1));
-  const slBuf = Number(
-    ((base.slBuf + asset.slOffset) * Math.sqrt(ratioClamp)).toFixed(2)
-  );
-  const tp1Mult = Number((base.tp1Mult * (0.9 + ratioClamp * 0.1)).toFixed(2));
-  const tp2Mult = Number(
-    Math.max(tp1Mult + 0.75, base.tp2Mult * (0.9 + ratioClamp * 0.1)).toFixed(2)
-  );
-
-  return {
-    maxLimitMult: Number((base.limitMult * asset.distMult).toFixed(2)),
-    entryBuf: Number((slBuf * 0.25 + asset.entryOffset).toFixed(2)),
-    slBuf,
-    tp1Mult,
-    tp2Mult,
-    minRR: base.minRR,
-  };
-}
-
-function extractSwings(candles) {
-  const highs = [];
-  const lows = [];
-  for (let i = 1; i < candles.length - 1; i++) {
-    if (
-      candles[i].high >= candles[i - 1].high &&
-      candles[i].high >= candles[i + 1].high
-    ) {
-      highs.push(candles[i].high);
-    }
-    if (
-      candles[i].low <= candles[i - 1].low &&
-      candles[i].low <= candles[i + 1].low
-    ) {
-      lows.push(candles[i].low);
-    }
-  }
-  const allHighs = candles.map((c) => c.high);
-  const allLows = candles.map((c) => c.low);
-  return {
-    lastSwingHigh: highs.length ? highs[highs.length - 1] : Math.max(...allHighs),
-    lastSwingLow: lows.length ? lows[lows.length - 1] : Math.min(...allLows),
-    rangeHigh: Math.max(...allHighs),
-    rangeLow: Math.min(...allLows),
-  };
-}
-
-function analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
-  if (!Array.isArray(candles) || candles.length < 4) {
-    return {
-      regime,
-      structureState: "INSUFFICIENT",
-      supportScore: 0,
-      resistanceScore: 0,
-      anchoredSupport: null,
-      anchoredResistance: null,
-      lastImpulse: "NONE",
-      wickNoiseRatio: 0,
-    };
-  }
-
-  const safeAtr = atr && atr > 0 ? atr : 1;
-  const minBodyRatio =
-    regime === "HIGH" ? 0.45 : regime === "LOW" ? 0.55 : 0.5;
-  const spikeThreshold =
-    regime === "HIGH" ? 2.4 : regime === "LOW" ? 1.8 : 2.1;
-
-  const enriched = candles.map((c) => {
-    const range = Math.max(c.high - c.low, 1e-9);
-    const body = Math.abs(c.close - c.open);
-    const upperWick = c.high - Math.max(c.open, c.close);
-    const lowerWick = Math.min(c.open, c.close) - c.low;
-    return {
-      ...c,
-      range,
-      bodyRatio: body / range,
-      upperWickRatio: upperWick / range,
-      lowerWickRatio: lowerWick / range,
-      rangeAtr: range / safeAtr,
-      isBull: c.close > c.open,
-      isBear: c.close < c.open,
-      isSpike: range / safeAtr >= spikeThreshold,
-    };
-  });
-
-  const recent = enriched.slice(-12);
-  const spikeCount = recent.filter((c) => c.isSpike).length;
-  const wickNoiseRatio = Number((spikeCount / recent.length).toFixed(2));
-
-  const pivotLows = [];
-  const pivotHighs = [];
-  for (let i = 1; i < enriched.length - 1; i++) {
-    const prev = enriched[i - 1];
-    const curr = enriched[i];
-    const next = enriched[i + 1];
-
-    if (curr.low <= prev.low && curr.low <= next.low) {
-      const anchor =
-        regime === "HIGH" && curr.isSpike
-          ? Math.min(curr.open, curr.close)
-          : curr.low;
-      pivotLows.push({
-        price: anchor,
-        lowerWickRatio: curr.lowerWickRatio,
-        idx: i,
-      });
-    }
-    if (curr.high >= prev.high && curr.high >= next.high) {
-      const anchor =
-        regime === "HIGH" && curr.isSpike
-          ? Math.max(curr.open, curr.close)
-          : curr.high;
-      pivotHighs.push({
-        price: anchor,
-        upperWickRatio: curr.upperWickRatio,
-        idx: i,
-      });
-    }
-  }
-
-  const clusterTolerance =
-    safeAtr * (regime === "HIGH" ? 0.65 : regime === "LOW" ? 0.35 : 0.45);
-
-  const scoreCluster = (pivots, isSupport) => {
-    if (!pivots.length) return { price: null, score: 0 };
-    const latest = pivots[pivots.length - 1];
-    const touches = pivots.filter(
-      (p) => Math.abs(p.price - latest.price) <= clusterTolerance
-    );
-    const wickBonus = touches.reduce(
-      (acc, p) => acc + (isSupport ? p.lowerWickRatio : p.upperWickRatio),
-      0
-    );
-    const score = Number((touches.length * 1.2 + wickBonus).toFixed(2));
-    const avgPrice = touches.reduce((s, p) => s + p.price, 0) / touches.length;
-    return { price: avgPrice, score };
-  };
-
-  const sup = scoreCluster(pivotLows, true);
-  const res = scoreCluster(pivotHighs, false);
-
-  const last = enriched[enriched.length - 1];
-  const prev = enriched[enriched.length - 2];
-  const isEngulfingBull =
-    last.isBull && prev.isBear && last.close > prev.open && last.open < prev.close;
-  const isEngulfingBear =
-    last.isBear && prev.isBull && last.close < prev.open && last.open > prev.close;
-
-  let lastImpulse = "RANGE";
-  if (isEngulfingBull || (last.isBull && last.bodyRatio >= minBodyRatio)) {
-    lastImpulse = "BULL_IMPULSE";
-  } else if (
-    isEngulfingBear ||
-    (last.isBear && last.bodyRatio >= minBodyRatio)
-  ) {
-    lastImpulse = "BEAR_IMPULSE";
-  }
-
-  let structureState = "BALANCED";
-  if (sup.score >= res.score + 0.8) structureState = "SUPPORT_HEAVY";
-  else if (res.score >= sup.score + 0.8) structureState = "RESISTANCE_HEAVY";
-
-  return {
-    regime,
-    structureState,
-    supportScore: sup.score,
-    resistanceScore: res.score,
-    anchoredSupport: sup.price,
-    anchoredResistance: res.price,
-    lastImpulse,
-    wickNoiseRatio,
-  };
-}
-
-async function fetchMultiTimeframeOHLC(symbol, apiKey, ctx = null) {
-  if (!apiKey) {
-    return {
-      symbol,
-      hasValidData: false,
-      hasCandles: false,
-      error: "TWELVEDATA_API_KEY belum diisi",
-      h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
-      h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
-      referencePrice: null,
-    };
-  }
-
-  const [h4, h1] = await Promise.all([
-    fetchTimeSeries(symbol, "4h", 24, apiKey, ctx),
-    fetchTimeSeries(symbol, "1h", 36, apiKey, ctx),
-  ]);
-
-  let fallbackQuote = null;
-  let quoteOk = false;
-
-  if (!h4.ok || !h1.ok) {
-    try {
-      const qRes = await fetch(
-        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
+          "Cache-Control": `public, max-age=${ttlSeconds}`, }, }); const putPromise = cache.put(new Request(cacheKeyUrl), cacheRes); if (ctx?.waitUntil) ctx.waitUntil(putPromise); else await putPromise; }  return result; } catch (err) { return { ok: false, error: err?.message \vert{}\vert{} "Network error", candles: [] }; } }  function calcATR(candles, period = 14) { if (!Array.isArray(candles) \vert{}\vert{} candles.length < 2) return null; const trs = []; for (let i = 1; i < candles.length; i++) { const curr = candles[i]; const prevClose = candles[i - 1].close; const tr = Math.max( curr.high - curr.low, Math.abs(curr.high - prevClose), Math.abs(curr.low - prevClose) ); trs.push(tr); } const slice = trs.slice(-period); return slice.reduce((a, b) => a + b, 0) / slice.length; }  function computeVolatilityRegime(candles, fallbackPrice) { const atrRecent = calcATR(candles, 7); const atrBaseline = calcATR(candles, 21); const atr = atrRecent ?? atrBaseline ?? fallbackPrice * 0.005;  if (!atrRecent \vert{}\vert{} !atrBaseline \vert{}\vert{} atrBaseline <= 0) { return { regime: "NORMAL", ratio: 1.0, atr }; }  const ratio = atrRecent / atrBaseline; if (ratio < 0.85) return { regime: "LOW", ratio, atr }; if (ratio > 1.35) return { regime: "HIGH", ratio, atr }; return { regime: "NORMAL", ratio, atr }; }  function getAssetProfile(category) { if (category === 3) { return { distMult: 1.18, entryOffset: 0.22, slOffset: 0.12 }; } if (category === 2 \vert{}\vert{} category === 6) { return { distMult: 1.1, entryOffset: 0.18, slOffset: 0.06 }; } return { distMult: 1.0, entryOffset: 0.15, slOffset: 0.0 }; }  function getAdaptiveParams(category, regime, ratio) { const asset = getAssetProfile(category); const base = regime === "LOW" ? { limitMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3, minRR: 1.2 } : regime === "HIGH" ? { limitMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1, minRR: 1.35 } : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65, minRR: 1.25 };  const ratioClamp = Math.min(1.4, Math.max(0.75, ratio \vert{}\vert{} 1)); const slBuf = Number( ((base.slBuf + asset.slOffset) * Math.sqrt(ratioClamp)).toFixed(2) ); const tp1Mult = Number((base.tp1Mult * (0.9 + ratioClamp * 0.1)).toFixed(2)); const tp2Mult = Number( Math.max(tp1Mult + 0.75, base.tp2Mult * (0.9 + ratioClamp * 0.1)).toFixed(2) );  return { maxLimitMult: Number((base.limitMult * asset.distMult).toFixed(2)), entryBuf: Number((slBuf * 0.25 + asset.entryOffset).toFixed(2)), slBuf, tp1Mult, tp2Mult, minRR: base.minRR, }; }  function extractSwings(candles) { const highs = []; const lows = []; for (let i = 1; i < candles.length - 1; i++) { if ( candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high ) { highs.push(candles[i].high); } if ( candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low ) { lows.push(candles[i].low); } } const allHighs = candles.map((c) => c.high); const allLows = candles.map((c) => c.low); return { lastSwingHigh: highs.length ? highs[highs.length - 1] : Math.max(...allHighs), lastSwingLow: lows.length ? lows[lows.length - 1] : Math.min(...allLows), rangeHigh: Math.max(...allHighs), rangeLow: Math.min(...allLows), }; }  function analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") { if (!Array.isArray(candles) \vert{}\vert{} candles.length < 4) { return { regime, structureState: "INSUFFICIENT", supportScore: 0, resistanceScore: 0, anchoredSupport: null, anchoredResistance: null, lastImpulse: "NONE", wickNoiseRatio: 0, }; }  const safeAtr = atr && atr > 0 ? atr : 1; const minBodyRatio = regime === "HIGH" ? 0.45 : regime === "LOW" ? 0.55 : 0.5; const spikeThreshold = regime === "HIGH" ? 2.4 : regime === "LOW" ? 1.8 : 2.1;  const enriched = candles.map((c) => { const range = Math.max(c.high - c.low, 1e-9); const body = Math.abs(c.close - c.open); const upperWick = c.high - Math.max(c.open, c.close); const lowerWick = Math.min(c.open, c.close) - c.low; return { ...c, range, bodyRatio: body / range, upperWickRatio: upperWick / range, lowerWickRatio: lowerWick / range, rangeAtr: range / safeAtr, isBull: c.close > c.open, isBear: c.close < c.open, isSpike: range / safeAtr >= spikeThreshold, }; });  const recent = enriched.slice(-12); const spikeCount = recent.filter((c) => c.isSpike).length; const wickNoiseRatio = Number((spikeCount / recent.length).toFixed(2));  const pivotLows = []; const pivotHighs = []; for (let i = 1; i < enriched.length - 1; i++) { const prev = enriched[i - 1]; const curr = enriched[i]; const next = enriched[i + 1];  if (curr.low <= prev.low && curr.low <= next.low) { const anchor = regime === "HIGH" && curr.isSpike ? Math.min(curr.open, curr.close) : curr.low; pivotLows.push({ price: anchor, lowerWickRatio: curr.lowerWickRatio, idx: i }); } if (curr.high >= prev.high && curr.high >= next.high) { const anchor = regime === "HIGH" && curr.isSpike ? Math.max(curr.open, curr.close) : curr.high; pivotHighs.push({ price: anchor, upperWickRatio: curr.upperWickRatio, idx: i }); } }  const clusterTolerance = safeAtr * (regime === "HIGH" ? 0.65 : regime === "LOW" ? 0.35 : 0.45);  const scoreCluster = (pivots, isSupport) => { if (!pivots.length) return { price: null, score: 0 }; const latest = pivots[pivots.length - 1]; const touches = pivots.filter( (p) => Math.abs(p.price - latest.price) <= clusterTolerance ); const wickBonus = touches.reduce( (acc, p) => acc + (isSupport ? p.lowerWickRatio : p.upperWickRatio), 0 ); const score = Number((touches.length * 1.2 + wickBonus).toFixed(2)); const avgPrice = touches.reduce((s, p) => s + p.price, 0) / touches.length; return { price: avgPrice, score }; };  const sup = scoreCluster(pivotLows, true); const res = scoreCluster(pivotHighs, false);  const last = enriched[enriched.length - 1]; const prev = enriched[enriched.length - 2]; const isEngulfingBull = last.isBull && prev.isBear && last.close > prev.open && last.open < prev.close; const isEngulfingBear = last.isBear && prev.isBull && last.close < prev.open && last.open > prev.close;  let lastImpulse = "RANGE"; if (isEngulfingBull \vert{}\vert{} (last.isBull && last.bodyRatio >= minBodyRatio)) { lastImpulse = "BULL_IMPULSE"; } else if ( isEngulfingBear \vert{}\vert{} (last.isBear && last.bodyRatio >= minBodyRatio) ) { lastImpulse = "BEAR_IMPULSE"; }  let structureState = "BALANCED"; if (sup.score >= res.score + 0.8) structureState = "SUPPORT_HEAVY"; else if (res.score >= sup.score + 0.8) structureState = "RESISTANCE_HEAVY";  return { regime, structureState, supportScore: sup.score, resistanceScore: res.score, anchoredSupport: sup.price, anchoredResistance: res.price, lastImpulse, wickNoiseRatio, }; }  async function fetchMultiTimeframeOHLC(symbol, apiKey, ctx = null) { if (!apiKey) { return { symbol, hasValidData: false, hasCandles: false, error: "TWELVEDATA_API_KEY belum diisi", h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] }, h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] }, referencePrice: null, }; }  const [h4, h1] = await Promise.all([ fetchTimeSeries(symbol, "4h", 24, apiKey, ctx), fetchTimeSeries(symbol, "1h", 36, apiKey, ctx), ]);  let fallbackQuote = null; let quoteOk = false;  if (!h4.ok \vert{}\vert{} !h1.ok) { try { const qRes = await fetch( `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
           symbol
-        )}&apikey=${encodeURIComponent(apiKey)}`
-      );
-      if (qRes.ok) {
-        const q = await qRes.json();
-        const price = Number(q?.close ?? q?.price);
-        if (Number.isFinite(price) && !q?.code) {
-          quoteOk = true;
-          fallbackQuote = { price };
-        }
-      }
-    } catch {
-      // abaikan error fallback quote
-    }
-  }
-
-  const lastH1 = h1.candles[h1.candles.length - 1];
-  const lastH4 = h4.candles[h4.candles.length - 1];
-  const referencePrice =
-    lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
-  const hasCandles = h4.ok || h1.ok;
-
-  return {
-    symbol,
-    hasValidData: hasCandles || quoteOk,
-    hasCandles,
-    error: !(hasCandles || quoteOk)
-      ? [h4.error, h1.error].filter(Boolean).join(" | ")
-      : null,
-    h4,
-    h1,
-    referencePrice,
-    usedFallbackQuote: !hasCandles && quoteOk,
-  };
-}
-
-function computeDeterministicDraft(symbol, category, marketData) {
-  const label = LIST_LABELS[category] || "Utama";
-  const h4Candles = marketData.h4?.candles || [];
-  const h1Candles = marketData.h1?.candles || [];
-
-  const price = marketData.referencePrice;
-  const decimals = decimalsForSymbol(symbol, price);
-
-  const vol = computeVolatilityRegime(h1Candles, price);
-  const adaptive = getAdaptiveParams(category, vol.regime, vol.ratio);
-  const atr1h = vol.atr;
-
-  const struct1H = analyzeAdaptiveCandleStructure(h1Candles, atr1h, vol.regime);
-  const struct4H = analyzeAdaptiveCandleStructure(
-    h4Candles,
-    atr1h * 1.8,
-    vol.regime
-  );
-
-  const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
-  const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
-
-  const rawSupport = Math.min(
-    h1Swings?.lastSwingLow ?? price,
-    h4Swings?.lastSwingLow ?? price
-  );
-  const rawResistance = Math.max(
-    h1Swings?.lastSwingHigh ?? price,
-    h4Swings?.lastSwingHigh ?? price
-  );
-
-  const supportZone =
-    struct1H.anchoredSupport !== null
-      ? (rawSupport + struct1H.anchoredSupport) / 2
-      : rawSupport;
-  const resistanceZone =
-    struct1H.anchoredResistance !== null
-      ? (rawResistance + struct1H.anchoredResistance) / 2
-      : rawResistance;
-
-  const maxLimitDistance = atr1h * adaptive.maxLimitMult;
-  const distToSupport = price - supportZone;
-  const distToResistance = resistanceZone - price;
-
-  const supportValid = distToSupport > 0 && distToSupport <= maxLimitDistance;
-  const resistanceValid =
-    distToResistance > 0 && distToResistance <= maxLimitDistance;
-
-  let chosenSide = null;
-  if (!marketData.hasCandles) {
-    chosenSide = null;
-  } else if (supportValid && resistanceValid) {
-    const supCost = distToSupport / atr1h - struct1H.supportScore * 0.15;
-    const resCost = distToResistance / atr1h - struct1H.resistanceScore * 0.15;
-    chosenSide = supCost <= resCost ? "BUY" : "SELL";
-  } else if (supportValid) {
-    chosenSide = "BUY";
-  } else if (resistanceValid) {
-    chosenSide = "SELL";
-  }
-
-  let signal = "WAIT";
-  let orderType = "NONE";
-  let entry = null;
-  let sl = null;
-  let tp1 = null;
-  let tp2 = null;
-  let rr = null;
-  let ruleReason = !marketData.hasCandles
-    ? "Data candle OHLC tidak tersedia (hanya quote fallback); WAIT demi keamanan."
-    : `Rejim ${vol.regime} (${vol.ratio.toFixed(
-        2
-      )}x): harga di luar batas limit ${adaptive.maxLimitMult}x ATR (S:${fmt(
-        supportZone,
-        decimals
-      )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(atr1h, decimals)}).`;
-
-  if (chosenSide === "BUY") {
-    const candidateEntry = Number(
-      (supportZone + atr1h * adaptive.entryBuf).toFixed(decimals)
-    );
-    const candidateSl = Number(
-      (supportZone - atr1h * adaptive.slBuf).toFixed(decimals)
-    );
-    const risk = candidateEntry - candidateSl;
-
-    if (risk > 0) {
-      const structTp1 =
-        resistanceZone > candidateEntry + risk * adaptive.minRR
-          ? resistanceZone - atr1h * 0.1
-          : candidateEntry + risk * adaptive.tp1Mult;
-      const candidateTp1 = Number(
-        Math.max(candidateEntry + risk * adaptive.minRR, structTp1).toFixed(
-          decimals
-        )
-      );
-      const candidateTp2 = Number(
-        Math.max(
-          candidateTp1 + risk * 0.65,
-          candidateEntry + risk * adaptive.tp2Mult
-        ).toFixed(decimals)
-      );
-      const calcRr = (candidateTp1 - candidateEntry) / risk;
-
-      if (
-        candidateSl < candidateEntry &&
-        candidateEntry < candidateTp1 &&
-        candidateTp1 < candidateTp2 &&
-        calcRr >= adaptive.minRR
-      ) {
-        signal = "BUY LIMIT";
-        orderType = "LIMIT";
-        entry = candidateEntry;
-        sl = candidateSl;
-        tp1 = candidateTp1;
-        tp2 = candidateTp2;
-        rr = Number(calcRr.toFixed(2));
-        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
-          2
-        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): BUY LIMIT di support ${fmt(
+        )}&apikey=${encodeURIComponent(apiKey)}` ); if (qRes.ok) { const q = await qRes.json(); const price = Number(q?.close ?? q?.price); if (Number.isFinite(price) && !q?.code) { quoteOk = true; fallbackQuote = { price }; } } } catch { // abaikan error fallback quote } }  const lastH1 = h1.candles[h1.candles.length - 1]; const lastH4 = h4.candles[h4.candles.length - 1]; const referencePrice = lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null; const hasCandles = h4.ok \vert{}\vert{} h1.ok;  return { symbol, hasValidData: hasCandles \vert{}\vert{} quoteOk, hasCandles, error: !(hasCandles \vert{}\vert{} quoteOk) ? [h4.error, h1.error].filter(Boolean).join(" \vert{} ") : null, h4, h1, referencePrice, usedFallbackQuote: !hasCandles && quoteOk, }; }  function computeDeterministicDraft(symbol, category, marketData) { const label = LIST_LABELS[category] \vert{}\vert{} "Utama"; const h4Candles = marketData.h4?.candles \vert{}\vert{} []; const h1Candles = marketData.h1?.candles \vert{}\vert{} [];  const price = marketData.referencePrice; const decimals = decimalsForSymbol(symbol, price);  const vol = computeVolatilityRegime(h1Candles, price); const adaptive = getAdaptiveParams(category, vol.regime, vol.ratio); const atr1h = vol.atr;  const struct1H = analyzeAdaptiveCandleStructure(h1Candles, atr1h, vol.regime); const struct4H = analyzeAdaptiveCandleStructure( h4Candles, atr1h * 1.8, vol.regime );  const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null; const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;  const rawSupport = Math.min( h1Swings?.lastSwingLow ?? price, h4Swings?.lastSwingLow ?? price ); const rawResistance = Math.max( h1Swings?.lastSwingHigh ?? price, h4Swings?.lastSwingHigh ?? price );  const supportZone = struct1H.anchoredSupport !== null ? (rawSupport + struct1H.anchoredSupport) / 2 : rawSupport; const resistanceZone = struct1H.anchoredResistance !== null ? (rawResistance + struct1H.anchoredResistance) / 2 : rawResistance;  const maxLimitDistance = atr1h * adaptive.maxLimitMult; const distToSupport = price - supportZone; const distToResistance = resistanceZone - price;  const supportValid = distToSupport > 0 && distToSupport <= maxLimitDistance; const resistanceValid = distToResistance > 0 && distToResistance <= maxLimitDistance;  let chosenSide = null; if (!marketData.hasCandles) { chosenSide = null; } else if (supportValid && resistanceValid) { const supCost = distToSupport / atr1h - struct1H.supportScore * 0.15; const resCost = distToResistance / atr1h - struct1H.resistanceScore * 0.15; chosenSide = supCost <= resCost ? "BUY" : "SELL"; } else if (supportValid) { chosenSide = "BUY"; } else if (resistanceValid) { chosenSide = "SELL"; }  let signal = "WAIT"; let orderType = "NONE"; let entry = null; let sl = null; let tp1 = null; let tp2 = null; let rr = null; let ruleReason = !marketData.hasCandles ? "Data candle OHLC tidak tersedia (hanya quote fallback); WAIT demi keamanan." : `Rejim ${vol.regime} (${vol.ratio.toFixed( 2 )}x): harga di luar batas limit${adaptive.maxLimitMult}x ATR (S:${fmt( supportZone, decimals )} \vert{} R:${fmt(resistanceZone, decimals)} | ATR:${fmt(atr1h, decimals)}).`;  if (chosenSide === "BUY") { const candidateEntry = Number( (supportZone + atr1h * adaptive.entryBuf).toFixed(decimals) ); const candidateSl = Number( (supportZone - atr1h * adaptive.slBuf).toFixed(decimals) ); const risk = candidateEntry - candidateSl;  if (risk > 0) { const structTp1 = resistanceZone > candidateEntry + risk * adaptive.minRR ? resistanceZone - atr1h * 0.1 : candidateEntry + risk * adaptive.tp1Mult; const candidateTp1 = Number( Math.max(candidateEntry + risk * adaptive.minRR, structTp1).toFixed( decimals ) ); const candidateTp2 = Number( Math.max( candidateTp1 + risk * 0.65, candidateEntry + risk * adaptive.tp2Mult ).toFixed(decimals) ); const calcRr = (candidateTp1 - candidateEntry) / risk;  if ( candidateSl < candidateEntry && candidateEntry < candidateTp1 && candidateTp1 < candidateTp2 && calcRr >= adaptive.minRR ) { signal = "BUY LIMIT"; orderType = "LIMIT"; entry = candidateEntry; sl = candidateSl; tp1 = candidateTp1; tp2 = candidateTp2; rr = Number(calcRr.toFixed(2)); ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed( 2 )}x,${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): BUY LIMIT di support${fmt(
           supportZone,
           decimals
         )}.`;
       } else {
-        ruleReason = `BUY LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`;
-      }
-    }
-  } else if (chosenSide === "SELL") {
-    const candidateEntry = Number(
-      (resistanceZone - atr1h * adaptive.entryBuf).toFixed(decimals)
-    );
-    const candidateSl = Number(
-      (resistanceZone + atr1h * adaptive.slBuf).toFixed(decimals)
-    );
-    const risk = candidateSl - candidateEntry;
-
-    if (risk > 0) {
-      const structTp1 =
-        supportZone < candidateEntry - risk * adaptive.minRR
-          ? supportZone + atr1h * 0.1
-          : candidateEntry - risk * adaptive.tp1Mult;
-      const candidateTp1 = Number(
-        Math.min(candidateEntry - risk * adaptive.minRR, structTp1).toFixed(
-          decimals
-        )
-      );
-      const candidateTp2 = Number(
-        Math.min(
-          candidateTp1 - risk * 0.65,
-          candidateEntry - risk * adaptive.tp2Mult
-        ).toFixed(decimals)
-      );
-      const calcRr = (candidateEntry - candidateTp1) / risk;
-
-      if (
-        candidateTp2 < candidateTp1 &&
-        candidateTp1 < candidateEntry &&
-        candidateEntry < candidateSl &&
-        calcRr >= adaptive.minRR
-      ) {
-        signal = "SELL LIMIT";
-        orderType = "LIMIT";
-        entry = candidateEntry;
-        sl = candidateSl;
-        tp1 = candidateTp1;
-        tp2 = candidateTp2;
-        rr = Number(calcRr.toFixed(2));
-        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
-          2
-        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): SELL LIMIT di resistance ${fmt(
+        ruleReason = `BUY LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`; } } } else if (chosenSide === "SELL") { const candidateEntry = Number( (resistanceZone - atr1h * adaptive.entryBuf).toFixed(decimals) ); const candidateSl = Number( (resistanceZone + atr1h * adaptive.slBuf).toFixed(decimals) ); const risk = candidateSl - candidateEntry;  if (risk > 0) { const structTp1 = supportZone < candidateEntry - risk * adaptive.minRR ? supportZone + atr1h * 0.1 : candidateEntry - risk * adaptive.tp1Mult; const candidateTp1 = Number( Math.min(candidateEntry - risk * adaptive.minRR, structTp1).toFixed( decimals ) ); const candidateTp2 = Number( Math.min( candidateTp1 - risk * 0.65, candidateEntry - risk * adaptive.tp2Mult ).toFixed(decimals) ); const calcRr = (candidateEntry - candidateTp1) / risk;  if ( candidateTp2 < candidateTp1 && candidateTp1 < candidateEntry && candidateEntry < candidateSl && calcRr >= adaptive.minRR ) { signal = "SELL LIMIT"; orderType = "LIMIT"; entry = candidateEntry; sl = candidateSl; tp1 = candidateTp1; tp2 = candidateTp2; rr = Number(calcRr.toFixed(2)); ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed( 2 )}x,${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): SELL LIMIT di resistance${fmt(
           resistanceZone,
           decimals
         )}.`;
@@ -923,142 +433,45 @@ function formatDeterministicBody(draft) {
   const s4 = draft.struct4H;
   const lines = [
     "1. Bias / Struktur Pasar:",
-    `   • Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
-    `   • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | S: ${fmt(
-      draft.supportZone,
-      d
-    )} | R: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
-    "2. Sinyal:",
-    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
-    "3. Titik Entry, SL, dan TP (Adaptive S/R):",
-  ];
-
-  if (draft.signal === "WAIT") {
-    lines.push("   • Entry: Tunggu retest zona S/R");
-    lines.push("   • Stop Loss (SL): -");
-    lines.push("   • TP1: -");
-    lines.push("   • TP2: -");
-  } else {
-    lines.push(
-      `   • Entry (${draft.signal}): ${fmt(draft.entry, d)} (buf ${draft.adaptiveParams.entryBuf}x ATR)`
+    `   • Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} \vert{} WickNoise:${s1.wickNoiseRatio}`,
+    `   • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | S: ${fmt( draft.supportZone, d )} \vert{} R:${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`, "2. Sinyal:", `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0\%)`, "3. Titik Entry, SL, dan TP (Adaptive S/R):", ];  if (draft.signal === "WAIT") { lines.push("   • Entry: Tunggu retest zona S/R"); lines.push("   • Stop Loss (SL): -"); lines.push("   • TP1: -"); lines.push("   • TP2: -"); } else { lines.push( `   • Entry (${draft.signal}): ${fmt(draft.entry, d)} (buf${draft.adaptiveParams.entryBuf}x ATR)`
     );
     lines.push(
-      `   • Stop Loss (SL): ${fmt(draft.sl, d)} (adaptif ${draft.adaptiveParams.slBuf}x ATR)`
+      `   • Stop Loss (SL): ${fmt(draft.sl, d)} (adaptif${draft.adaptiveParams.slBuf}x ATR)`
     );
     lines.push(
-      `   • TP1: ${fmt(draft.tp1, d)} (adaptif ${draft.adaptiveParams.tp1Mult}x)`
-    );
-    lines.push(
-      `   • TP2: ${fmt(draft.tp2, d)} (adaptif ${draft.adaptiveParams.tp2Mult}x | R:R ~${draft.rr})`
+      `   • TP1: ${fmt(draft.tp1, d)} (adaptif ${draft.adaptiveParams.tp1Mult}x)` ); lines.push( `   • TP2: ${fmt(draft.tp2, d)} (adaptif ${draft.adaptiveParams.tp2Mult}x \vert{} R:R ~${draft.rr})`
     );
   }
 
   lines.push("4. Alasan Singkat:");
-  lines.push(`   • ${draft.ruleReason}`);
-
-  if (draft.usedFallbackQuote) {
-    lines.push("   • Catatan: Sebagian data memakai quote fallback.");
-  }
-
-  return lines.join("\n");
-}
-
-function validateNarrationAgainstDraft(aiText, draft) {
-  if (!aiText) return false;
-  const upper = aiText.toUpperCase();
-
-  if (draft.signal === "BUY LIMIT") {
-    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
-  } else if (draft.signal === "SELL LIMIT") {
-    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
-  } else {
-    if (
-      !upper.includes("WAIT") ||
-      upper.includes("BUY LIMIT") ||
-      upper.includes("SELL LIMIT")
-    ) {
-      return false;
-    }
-  }
-
-  if (draft.signal !== "WAIT") {
-    const d = draft.decimals;
-    const expected = [
-      fmt(draft.entry, d),
-      fmt(draft.sl, d),
-      fmt(draft.tp1, d),
-      fmt(draft.tp2, d),
-    ];
-    for (const numStr of expected) {
-      if (!aiText.includes(numStr)) return false;
-    }
-  }
-
-  return (
-    aiText.includes("1. Bias") &&
-    aiText.includes("2. Sinyal") &&
-    aiText.includes("3. Titik Entry") &&
-    aiText.includes("4. Alasan Singkat")
-  );
-}
-
-async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
-  const deterministicBody = formatDeterministicBody(draft);
-  const baseHeader = `📊 ${draft.symbol} | Adaptive ${draft.volRegime} | Risk 1.0%`;
-
-  if (!apiKey) {
-    return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
-  }
-
-  const modelList = env.GEMINI_MODEL
-    ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
-    : GEMINI_MODELS;
-
-  const d = draft.decimals;
-  const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
-  const s1 = draft.struct1H;
-  const s4 = draft.struct4H;
-  const prompt = [
-    "Tugasmu HANYA menulis narasi singkat untuk draft limit order adaptif-deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
-    "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
-    "",
-    "DRAFT TERKUNCI (READ-ONLY):",
-    `Symbol: ${draft.symbol}`,
-    `Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
+  lines.push(`   • ${draft.ruleReason}`);  if (draft.usedFallbackQuote) { lines.push("   • Catatan: Sebagian data memakai quote fallback."); }  return lines.join("\n"); }  function validateNarrationAgainstDraft(aiText, draft) { if (!aiText) return false; const upper = aiText.toUpperCase();  if (draft.signal === "BUY LIMIT") { if (!upper.includes("BUY LIMIT") \vert{}\vert{} upper.includes("SELL LIMIT")) return false; } else if (draft.signal === "SELL LIMIT") { if (!upper.includes("SELL LIMIT") \vert{}\vert{} upper.includes("BUY LIMIT")) return false; } else { if ( !upper.includes("WAIT") \vert{}\vert{} upper.includes("BUY LIMIT") \vert{}\vert{} upper.includes("SELL LIMIT") ) { return false; } }  if (draft.signal !== "WAIT") { const d = draft.decimals; for (const numStr of [ fmt(draft.entry, d), fmt(draft.sl, d), fmt(draft.tp1, d), fmt(draft.tp2, d), ]) { if (!aiText.includes(numStr)) return false; } }  return ( aiText.includes("1. Bias") && aiText.includes("2. Sinyal") && aiText.includes("3. Titik Entry") && aiText.includes("4. Alasan Singkat") ); }  async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) { const deterministicBody = formatDeterministicBody(draft); const baseHeader = `📊 ${draft.symbol} | Adaptive ${draft.volRegime} \vert{} Risk 1.0\%`;  if (!apiKey) { return `${baseHeader} | Source: RULE\n\n${deterministicBody}`; }  const modelList = env.GEMINI_MODEL ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)] : GEMINI_MODELS;  const d = draft.decimals; const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT"; const s1 = draft.struct1H; const s4 = draft.struct4H; const prompt = [ "Tugasmu HANYA menulis narasi singkat untuk draft limit order adaptif-deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.", "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.", "", "DRAFT TERKUNCI (READ-ONLY):", `Symbol: ${draft.symbol}`,
+    `Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} \vert{} WickNoise:${s1.wickNoiseRatio}`,
     `Rejim Volatilitas: ${draft.volRegime} (${draft.volRatio}x)`,
     `Harga terakhir: ${fmt(draft.price, d)}`,
-    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(
-      draft.resistanceZone,
-      d
-    )} | ATR 1H: ${fmt(draft.atr1h, d)}`,
-    `Sinyal: ${draft.signal}`,
+    `Support: ${fmt(draft.supportZone, d)} \vert{} Resistance:${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`, `Sinyal: ${draft.signal}`,
     `Order Type: ${orderLabel}`,
-    `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`,
-    `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
-    `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
-    `TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
+    `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`, `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
+    `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`, `TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
     `Alasan dasar: ${draft.ruleReason}`,
     "",
     "FORMAT KELUARAN:",
     "1. Bias / Struktur Pasar:",
     "   • ...",
     "2. Sinyal:",
-    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
+    `   • ${draft.signal} \vert{} Order Type:${orderLabel} (Risiko per trade: 1.0%)`,
     "3. Titik Entry, SL, dan TP (Adaptive S/R):",
     `   • Entry (${draft.signal === "WAIT" ? "WAIT" : draft.signal}): ${
       draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)
     }`,
     `   • Stop Loss (SL): ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
-    `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
-    `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
+    `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`, `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
     "4. Alasan Singkat:",
     "   • ...",
   ].join("\n");
 
   for (const model of modelList) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent( model )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     try {
       const res = await fetch(url, {
@@ -1085,38 +498,36 @@ async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
         .trim();
 
       if (validateNarrationAgainstDraft(cleanBody, draft)) {
-        return `${baseHeader} | Source: RULE+AI (${model})\n\n${cleanBody}`;
-      }
-    } catch {
-      // lanjut fallback model atau RULE
-    }
-  }
+        return `${baseHeader} \vert{} Source: RULE+AI (${model})\n\n${cleanBody}`; } } catch { // lanjut fallback model atau RULE } }  return `${baseHeader} | Source: RULE\n\n${deterministicBody}`; }  function buildFallbackOhlcMarkdown(draft, style, notes) { const d = draft.decimals; const isWait = draft.signal === "WAIT"; return [ "## 1. Identifikasi OHLC & Mode", `- **Pair:** ${draft.symbol} (${draft.categoryLabel})`, `- **Mode / Gaya:** ${style}`,
+    `- **Harga Terakhir:** ${fmt(draft.price, d)} | **Rejim Volatilitas:** ${draft.volRegime} (${draft.volRatio}x)`,
+    notes ? `- **Catatan Trader:** ${notes}` : null,
+    "",
+    "## 2. Struktur Candle & Zona Kunci",
+    `- **1H:** ${draft.struct1H.structureState} (${draft.struct1H.lastImpulse}) | WickNoise: ${draft.struct1H.wickNoiseRatio}`, `- **4H:** ${draft.struct4H.structureState}`,
+    `- **Support / Resistance:** ${fmt(draft.supportZone, d)} /${fmt(draft.resistanceZone, d)} | **ATR 1H:** ${fmt(draft.atr1h, d)}`, "", "## 3. Rencana Limit Order (Deterministik)", `- **Sinyal:** ${draft.signal} (${draft.orderType})`, `- **Entry:** ${isWait ? "Tunggu retest zona S/R" : fmt(draft.entry, d)}`,
+    `- **Stop Loss (SL):** ${isWait ? "-" : fmt(draft.sl, d)}`, `- **TP1:** ${isWait ? "-" : fmt(draft.tp1, d)}`,
+    `- **TP2:** ${isWait ? "-" : fmt(draft.tp2, d)} (R:R ~${draft.rr ?? "-"})`,
+    "",
+    "## 4. Alasan & Risiko",
+    `- ${draft.ruleReason}`, ] .filter(Boolean) .join("\n"); }  async function buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) { const fallbackMd = buildFallbackOhlcMarkdown(draft, style, notes); if (!env.GEMINI_API_KEY) return fallbackMd;  const d = draft.decimals; const h1Tail = (marketData.h1?.candles \vert{}\vert{} []) .slice(-8) .map( (c) => `${c.datetime} O:${fmt(c.open, d)} H:${fmt(c.high, d)} L:${fmt(c.low, d)} C:${fmt(c.close, d)}`
+    )
+    .join("\n");
 
-  return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
-}
-
-async function sendTelegram(token, chatId, text, replyMarkup = null) {
-  if (!token) return;
-  const payload = {
-    chat_id: chatId,
-    text: String(text).slice(0, 4000),
-  };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-
-  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const prompt = [
+    "Susun laporan analisa teknikal OHLC dalam Bahasa Indonesia menggunakan Markdown rapi (tanpa mengarang angka baru).",
+    "Wajib pertahankan Sinyal, Entry, SL, TP1, dan TP2 sesuai DRAFT TERKUNCI.",
+    "",
+    `DRAFT TERKUNCI: Symbol=${draft.symbol} \vert{} Signal=${draft.signal} | OrderType=${draft.orderType} \vert{} Entry=${draft.entry ?? "-"} | SL=${draft.sl ?? "-"} \vert{} TP1=${draft.tp1 ?? "-"} | TP2=${draft.tp2 ?? "-"} \vert{} RR=${draft.rr ?? "-"} | Regime=${draft.volRegime} (${draft.volRatio}x) | S=${fmt(draft.supportZone, d)} \vert{} R=${fmt(draft.resistanceZone, d)} | ATR=${fmt(draft.atr1h, d)}`, `Gaya: ${style}`,
+    notes ? `Catatan: ${notes}` : "", "8 Candle 1H Terakhir:", h1Tail, "", "Gunakan heading: ## 1. Identifikasi OHLC & Mode, ## 2. Struktur Candle & Zona Kunci, ## 3. Rencana Limit Order, ## 4. Alasan & Risiko.", ] .filter(Boolean) .join("\n");  const models = env.GEMINI_MODEL ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)] : GEMINI_MODELS;  for (const model of models) { try { const res = await fetch( `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.15 }, }), } ); if (!res.ok) continue; const json = await res.json(); const text = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() \vert{}\vert{} ""; if (validateOhlcMarkdown(text, draft)) return text; } catch { // lanjut fallback } }  return fallbackMd; }  function validateOhlcMarkdown(text, draft) { if (!text) return false; const upper = text.toUpperCase();  if (draft.signal === "BUY LIMIT") { if (!upper.includes("BUY LIMIT") \vert{}\vert{} upper.includes("SELL LIMIT")) return false; } else if (draft.signal === "SELL LIMIT") { if (!upper.includes("SELL LIMIT") \vert{}\vert{} upper.includes("BUY LIMIT")) return false; } else if (!upper.includes("WAIT")) { return false; }  if (draft.signal !== "WAIT") { const d = draft.decimals; for (const val of [draft.entry, draft.sl, draft.tp1, draft.tp2]) { if (!text.includes(fmt(val, d))) return false; } } return true; }  async function sendTelegram(token, chatId, text, replyMarkup = null) { if (!token) return; const payload = { chat_id: chatId, text: String(text).slice(0, 4000) }; if (replyMarkup) payload.reply_markup = replyMarkup;  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 }
 
-async function editTelegramMessage(
-  token,
-  chatId,
-  messageId,
-  text,
-  replyMarkup = null
-) {
+async function editTelegramMessage(token, chatId, messageId, text, replyMarkup = null) {
   if (!token || !chatId || !messageId) return;
   const payload = {
     chat_id: chatId,
@@ -1125,16 +536,7 @@ async function editTelegramMessage(
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
 
-  await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-async function answerCallbackQuery(token, callbackQueryId, text = "") {
-  if (!token || !callbackQueryId) return;
-  await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+  await fetch(`https://api.telegram.org/bot${token}/editMessageText`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), }); }  async function answerCallbackQuery(token, callbackQueryId, text = "") { if (!token \vert{}\vert{} !callbackQueryId) return; await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
