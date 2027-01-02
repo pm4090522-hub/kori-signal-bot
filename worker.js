@@ -939,6 +939,75 @@ async function sendTelegramMessage(token, chatId, text) {
   }
 }
 
+function detectSymbolAndCategory(rawToken) {
+  const cleaned = String(rawToken || "")
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/@[\w_]+$/, "")
+    .toUpperCase();
+
+  if (!cleaned) return null;
+  if (["START", "PING", "MENU", "CEK", "HELP"].includes(cleaned)) return null;
+
+  let symbol = cleaned;
+  if (!symbol.includes("/")) {
+    if (/^[A-Z]{6}$/.test(symbol)) {
+      symbol = `${symbol.slice(0, 3)}/${symbol.slice(3)}`;
+    } else if (/^(BTC|ETH|SOL|XRP|BNB)(USD|USDT|IDR)$/.test(symbol)) {
+      const match = symbol.match(/^(BTC|ETH|SOL|XRP|BNB)(USD|USDT|IDR)$/);
+      symbol = `${match[1]}/${match[2]}`;
+    } else {
+      return null;
+    }
+  }
+
+  let category = "forex";
+  if (symbol.startsWith("XAU") || symbol.startsWith("XAG") || symbol.includes("OIL")) {
+    category = "commodity";
+  } else if (/^(BTC|ETH|SOL|XRP|BNB)\//.test(symbol)) {
+    category = "crypto";
+  } else if (/^(US30|NAS100|SPX500|GER40)/.test(symbol)) {
+    category = "index";
+  }
+
+  return { symbol, category };
+}
+
+function parseTelegramAnalysisCommand(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed.startsWith("/")) return null;
+
+  const parts = trimmed.split(/\s+/);
+  const firstToken = parts[0] || "";
+  const isCekCommand = /^\/cek(?:@[\w_]+)?$/i.test(firstToken);
+
+  const useChunks = parts.includes("--chunks");
+  const strictRr = parts.includes("--strict-rr");
+  const mode = parts.includes("--max") ? "max" : parts.includes("--rule") ? "rule" : "ai";
+
+  if (isCekCommand) {
+    const detected = detectSymbolAndCategory(parts[1] || "XAU/USD");
+    const symbol = detected?.symbol || (parts[1] || "XAU/USD").toUpperCase();
+    const explicitCategory =
+      parts[2] && !parts[2].startsWith("--") ? parts[2].toLowerCase() : null;
+    const category = explicitCategory || detected?.category || "commodity";
+    return { symbol, category, useChunks, strictRr, mode };
+  }
+
+  const detected = detectSymbolAndCategory(firstToken);
+  if (!detected) return null;
+
+  const explicitCategory =
+    parts[1] && !parts[1].startsWith("--") ? parts[1].toLowerCase() : null;
+  return {
+    symbol: detected.symbol,
+    category: explicitCategory || detected.category,
+    useChunks,
+    strictRr,
+    mode,
+  };
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -957,6 +1026,49 @@ export default {
       }
 
       const update = await request.json().catch(() => null);
+
+      const cb = update?.callback_query;
+      if (cb?.id && cb?.message?.chat?.id) {
+        const cbChatId = cb.message.chat.id;
+        const cbData = String(cb.data || "");
+        await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callback_query_id: cb.id }),
+        }).catch(() => {});
+
+        if (cbData.startsWith("refresh:")) {
+          const sym = cbData.replace("refresh:", "").toUpperCase() || "AUD/USD";
+          const detected = detectSymbolAndCategory(sym);
+          const symbol = detected?.symbol || sym;
+          const category = detected?.category || "forex";
+          const marketData = await fetchCascadeBarConfig(symbol, env.TWELVEDATA_API_KEY, ctx, {
+            mode: "ai",
+          });
+          const baseDraft = computeDeterministicDraft(symbol, category, marketData);
+          const finalDraft = await computeAiDraft(
+            symbol,
+            baseDraft,
+            marketData,
+            env.GEMINI_API_KEY,
+            "ai",
+            false
+          );
+          await sendTelegramMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            cbChatId,
+            formatSignalMessage(finalDraft, false)
+          );
+        } else {
+          await sendTelegramMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            cbChatId,
+            "Menu: /EURUSD | /XAUUSD --rule | /cek EUR/USD forex [--max] [--chunks] [--strict-rr]"
+          );
+        }
+        return new Response("OK", { status: 200 });
+      }
+
       const msg = update?.message || update?.edited_message;
       const chatId = msg?.chat?.id;
       const text = String(msg?.text || "").trim();
@@ -965,49 +1077,66 @@ export default {
         return new Response("OK", { status: 200 });
       }
 
-      if (text === "/ping" || text === "/start") {
+      const normalizedText = text.toLowerCase();
+      if (normalizedText === "/ping" || normalizedText === "ping" || normalizedText === "/start") {
         await sendTelegramMessage(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
-          "Bot aktif. Gunakan: /cek XAU/USD commodity [--rule|--max] [--chunks] [--strict-rr]"
+          "Bot aktif. Coba /EURUSD, /XAUUSD --rule, atau /cek EUR/USD forex [--max] [--chunks] [--strict-rr]"
         );
         return new Response("OK", { status: 200 });
       }
 
-      if (text.startsWith("/cek")) {
-        const parts = text.split(/\s+/);
-        const symbol = (parts[1] || "XAU/USD").toUpperCase();
-        const category = (parts[2] || "commodity").toLowerCase();
-        const useChunks = parts.includes("--chunks");
-        const strictRr = parts.includes("--strict-rr");
-        const mode = parts.includes("--max") ? "max" : parts.includes("--rule") ? "rule" : "ai";
-
-        try {
-          const marketData = await fetchCascadeBarConfig(symbol, env.TWELVEDATA_API_KEY, ctx, {
-            mode,
-            useChunks,
-          });
-          const baseDraft = computeDeterministicDraft(symbol, category, marketData);
-          const finalDraft =
-            mode === "rule"
-              ? computeRuleOnlySignal(baseDraft, strictRr)
-              : await computeAiDraft(symbol, baseDraft, marketData, env.GEMINI_API_KEY, mode, strictRr);
-
-          await sendTelegramMessage(
-            env.TELEGRAM_BOT_TOKEN,
-            chatId,
-            formatSignalMessage(finalDraft, strictRr)
-          );
-        } catch (err) {
-          console.error("/cek error:", err?.message || err);
-          await sendTelegramMessage(
-            env.TELEGRAM_BOT_TOKEN,
-            chatId,
-            `Gagal memproses ${symbol}: ${err?.message || "Unknown error"}`
-          );
-        }
+      if (normalizedText === "/menu") {
+        await sendTelegramMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          "Perintah:\n- /EURUSD\n- /XAUUSD --rule\n- /cek XAU/USD commodity --max --strict-rr"
+        );
+        return new Response("OK", { status: 200 });
       }
 
+      const cmd = parseTelegramAnalysisCommand(text);
+      if (cmd) {
+        try {
+          const marketData = await fetchCascadeBarConfig(cmd.symbol, env.TWELVEDATA_API_KEY, ctx, {
+            mode: cmd.mode,
+            useChunks: cmd.useChunks,
+          });
+          const baseDraft = computeDeterministicDraft(cmd.symbol, cmd.category, marketData);
+          const finalDraft =
+            cmd.mode === "rule"
+              ? computeRuleOnlySignal(baseDraft, cmd.strictRr)
+              : await computeAiDraft(
+                  cmd.symbol,
+                  baseDraft,
+                  marketData,
+                  env.GEMINI_API_KEY,
+                  cmd.mode,
+                  cmd.strictRr
+                );
+
+          await sendTelegramMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            chatId,
+            formatSignalMessage(finalDraft, cmd.strictRr)
+          );
+        } catch (err) {
+          console.error("Telegram analysis error:", err?.message || err);
+          await sendTelegramMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            chatId,
+            `Gagal memproses ${cmd.symbol}: ${err?.message || "Unknown error"}`
+          );
+        }
+        return new Response("OK", { status: 200 });
+      }
+
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        `Perintah "${text}" belum dikenali. Coba /EURUSD, /XAUUSD --rule, atau /cek EUR/USD forex.`
+      );
       return new Response("OK", { status: 200 });
     }
 
