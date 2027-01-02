@@ -42,6 +42,8 @@ const GEMINI_MODELS = [
   "gemini-1.5-flash",
 ];
 
+const WINDOW_4M_MS = 4 * 30 * 24 * 60 * 60 * 1000;
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -224,10 +226,10 @@ async function handleWebAnalyze(request, env, ctx) {
   }
 
   const category = inferCategoryFromSymbol(symbol, Number(body?.category) || null);
-  const style = String(body?.style || "Adaptive Limit Order (4H & 1H)");
+  const style = String(body?.style || "Adaptive Limit Order (4M -> 1D, 4H, 1H)");
   const notes = String(body?.notes || "").trim();
 
-  const marketData = await fetchMultiTimeframeOHLC(
+  const marketData = await fetch4MonthCascadeOHLC(
     symbol,
     env.TWELVEDATA_API_KEY,
     ctx
@@ -290,14 +292,14 @@ function inferCategoryFromSymbol(symbol, explicitCat = null) {
 
 async function evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
   const cat = inferCategoryFromSymbol(symbol, explicitCat);
-  const marketData = await fetchMultiTimeframeOHLC(
+  const marketData = await fetch4MonthCascadeOHLC(
     symbol,
     env.TWELVEDATA_API_KEY,
     ctx
   );
 
   if (!marketData.hasValidData) {
-    return `📊 ${symbol} (AI OHLC) | Data pasar tidak tersedia (${
+    return `📊 ${symbol} (AI 4M OHLC) | Data pasar tidak tersedia (${
       marketData.error || "cek simbol/API key TwelveData"
     }). Signal tidak diterbitkan.`;
   }
@@ -307,9 +309,11 @@ async function evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
     cat,
     marketData,
     env.GEMINI_API_KEY,
-    env
+    env,
+    "Adaptive Limit Order (4M -> 1D, 4H, 1H)",
+    ""
   );
-  return buildHybridSignalMessage(draft, marketData, env.GEMINI_API_KEY, env);
+  return buildHybridSignalMessage(draft);
 }
 
 function buildForexKeyboard(group = "major", page = 0, pageSize = 8) {
@@ -394,8 +398,58 @@ function fmt(val, decimals) {
   return Number(val).toFixed(decimals);
 }
 
+function toEpochMs(dt) {
+  const normalized = String(dt || "").trim().replace(" ", "T");
+  const t = Date.parse(normalized);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function sortAsc(candles) {
+  return [...(candles || [])].sort(
+    (a, b) => toEpochMs(a.datetime) - toEpochMs(b.datetime)
+  );
+}
+
+function slice4MonthsAsc(candles) {
+  const sorted = sortAsc(candles);
+  if (!sorted.length) return [];
+  const latestMs = toEpochMs(sorted[sorted.length - 1].datetime) || Date.now();
+  const cutoff = latestMs - WINDOW_4M_MS;
+  const inWindow = sorted.filter((c) => toEpochMs(c.datetime) >= cutoff);
+  return inWindow.length ? inWindow : sorted;
+}
+
+function groupMonthsAsc(candles1D, maxMonths = 4) {
+  const win = slice4MonthsAsc(candles1D);
+  const buckets = new Map();
+  for (const c of win) {
+    const key = String(c.datetime || "").slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(key)) continue;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        month: key,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume || 0,
+        bars: 1,
+      });
+    } else {
+      const b = buckets.get(key);
+      b.high = Math.max(b.high, c.high);
+      b.low = Math.min(b.low, c.low);
+      b.close = c.close;
+      b.volume += c.volume || 0;
+      b.bars += 1;
+    }
+  }
+  return Array.from(buckets.values()).slice(-maxMonths);
+}
+
 async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null) {
-  const ttlSeconds = interval === "4h" ? 1200 : 300;
+  const ttlSeconds =
+    interval === "1day" ? 3600 : interval === "4h" ? 1200 : 300;
   const cacheKeyUrl = `https://cache.kori-bot.local/ts?symbol=${encodeURIComponent(
     symbol
   )}&interval=${encodeURIComponent(interval)}&outputsize=${outputsize}`;
@@ -441,24 +495,25 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null)
       };
     }
 
-    const candles = data.values
-      .slice(0, outputsize)
-      .reverse()
-      .map((v) => ({
-        datetime: v.datetime,
-        open: Number(v.open),
-        high: Number(v.high),
-        low: Number(v.low),
-        close: Number(v.close),
-        volume: v.volume !== undefined ? Number(v.volume) : null,
-      }))
-      .filter(
-        (c) =>
-          Number.isFinite(c.open) &&
-          Number.isFinite(c.high) &&
-          Number.isFinite(c.low) &&
-          Number.isFinite(c.close)
-      );
+    const candles = sortAsc(
+      data.values
+        .slice(0, outputsize)
+        .map((v) => ({
+          datetime: v.datetime,
+          open: Number(v.open),
+          high: Number(v.high),
+          low: Number(v.low),
+          close: Number(v.close),
+          volume: v.volume !== undefined ? Number(v.volume) : null,
+        }))
+        .filter(
+          (c) =>
+            Number.isFinite(c.open) &&
+            Number.isFinite(c.high) &&
+            Number.isFinite(c.low) &&
+            Number.isFinite(c.close)
+        )
+    );
 
     const result = {
       ok: candles.length > 0,
@@ -482,6 +537,80 @@ async function fetchTimeSeries(symbol, interval, outputsize, apiKey, ctx = null)
   } catch (err) {
     return { ok: false, error: err?.message || "Network error", candles: [] };
   }
+}
+
+async function fetch4MonthCascadeOHLC(symbol, apiKey, ctx = null) {
+  if (!apiKey) {
+    return {
+      symbol,
+      hasValidData: false,
+      hasCandles: false,
+      error: "TWELVEDATA_API_KEY belum diisi",
+      d1: { ok: false, candles: [] },
+      h4: { ok: false, candles: [] },
+      h1: { ok: false, candles: [] },
+      monthlySummary: [],
+      referencePrice: null,
+    };
+  }
+
+  const [d1Raw, h4Raw, h1Raw] = await Promise.all([
+    fetchTimeSeries(symbol, "1day", 140, apiKey, ctx),
+    fetchTimeSeries(symbol, "4h", 320, apiKey, ctx),
+    fetchTimeSeries(symbol, "1h", 480, apiKey, ctx),
+  ]);
+
+  const d1 = slice4MonthsAsc(d1Raw.candles || []);
+  const h4 = slice4MonthsAsc(h4Raw.candles || []);
+  const h1 = slice4MonthsAsc(h1Raw.candles || []);
+  const monthlySummary = groupMonthsAsc(d1, 4);
+
+  let fallbackQuote = null;
+  let quoteOk = false;
+  if (!d1.length && !h4.length && !h1.length) {
+    try {
+      const qRes = await fetch(
+        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
+          symbol
+        )}&apikey=${encodeURIComponent(apiKey)}`
+      );
+      if (qRes.ok) {
+        const q = await qRes.json();
+        const price = Number(q?.close ?? q?.price);
+        if (Number.isFinite(price) && !q?.code) {
+          quoteOk = true;
+          fallbackQuote = { price };
+        }
+      }
+    } catch {
+      // abaikan error fallback quote
+    }
+  }
+
+  const referencePrice =
+    h1[h1.length - 1]?.close ??
+    h4[h4.length - 1]?.close ??
+    d1[d1.length - 1]?.close ??
+    fallbackQuote?.price ??
+    null;
+
+  const hasCandles = d1.length > 0 || h4.length > 0 || h1.length > 0;
+
+  return {
+    symbol,
+    hasValidData: hasCandles || quoteOk,
+    hasCandles,
+    usedFallbackQuote: !hasCandles && quoteOk,
+    error:
+      hasCandles || quoteOk
+        ? null
+        : [d1Raw.error, h4Raw.error, h1Raw.error].filter(Boolean).join(" | "),
+    d1: { ...d1Raw, candles: d1 },
+    h4: { ...h4Raw, candles: h4 },
+    h1: { ...h1Raw, candles: h1 },
+    monthlySummary,
+    referencePrice,
+  };
 }
 
 function calcATR(candles, period = 14) {
@@ -699,230 +828,30 @@ function analyzeAdaptiveCandleStructure(candles, atr, regime = "NORMAL") {
   };
 }
 
-async function fetchMultiTimeframeOHLC(symbol, apiKey, ctx = null) {
-  if (!apiKey) {
-    return {
-      symbol,
-      hasValidData: false,
-      hasCandles: false,
-      error: "TWELVEDATA_API_KEY belum diisi",
-      h4: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
-      h1: { ok: false, error: "TWELVEDATA_API_KEY belum diisi", candles: [] },
-      referencePrice: null,
-    };
-  }
-
-  const [h4, h1] = await Promise.all([
-    fetchTimeSeries(symbol, "4h", 24, apiKey, ctx),
-    fetchTimeSeries(symbol, "1h", 36, apiKey, ctx),
-  ]);
-
-  let fallbackQuote = null;
-  let quoteOk = false;
-
-  if (!h4.ok || !h1.ok) {
-    try {
-      const qRes = await fetch(
-        `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(
-          symbol
-        )}&apikey=${encodeURIComponent(apiKey)}`
-      );
-      if (qRes.ok) {
-        const q = await qRes.json();
-        const price = Number(q?.close ?? q?.price);
-        if (Number.isFinite(price) && !q?.code) {
-          quoteOk = true;
-          fallbackQuote = { price };
-        }
-      }
-    } catch {
-      // abaikan error fallback quote
-    }
-  }
-
-  const lastH1 = h1.candles[h1.candles.length - 1];
-  const lastH4 = h4.candles[h4.candles.length - 1];
-  const referencePrice =
-    lastH1?.close ?? lastH4?.close ?? fallbackQuote?.price ?? null;
-  const hasCandles = h4.ok || h1.ok;
-
-  return {
-    symbol,
-    hasValidData: hasCandles || quoteOk,
-    hasCandles,
-    error: !(hasCandles || quoteOk)
-      ? [h4.error, h1.error].filter(Boolean).join(" | ")
-      : null,
-    h4,
-    h1,
-    referencePrice,
-    usedFallbackQuote: !hasCandles && quoteOk,
-  };
-}
-
 function computeDeterministicDraft(symbol, category, marketData) {
   const label = LIST_LABELS[category] || "Utama";
+  const d1Candles = marketData.d1?.candles || [];
   const h4Candles = marketData.h4?.candles || [];
   const h1Candles = marketData.h1?.candles || [];
 
   const price = marketData.referencePrice;
   const decimals = decimalsForSymbol(symbol, price);
 
-  const vol = computeVolatilityRegime(h1Candles, price);
+  const vol = computeVolatilityRegime(h1Candles.length ? h1Candles : d1Candles, price);
   const adaptive = getAdaptiveParams(category, vol.regime, vol.ratio);
   const atr1h = vol.atr;
 
   const struct1H = analyzeAdaptiveCandleStructure(h1Candles, atr1h, vol.regime);
-  const struct4H = analyzeAdaptiveCandleStructure(
-    h4Candles,
-    atr1h * 1.8,
-    vol.regime
-  );
+  const struct4H = analyzeAdaptiveCandleStructure(h4Candles, atr1h * 1.8, vol.regime);
+  const struct1D = analyzeAdaptiveCandleStructure(d1Candles, atr1h * 4.5, vol.regime);
 
-  const h4Swings = h4Candles.length >= 3 ? extractSwings(h4Candles) : null;
-  const h1Swings = h1Candles.length >= 3 ? extractSwings(h1Candles) : null;
-
-  const rawSupport = Math.min(
-    h1Swings?.lastSwingLow ?? price,
-    h4Swings?.lastSwingLow ?? price
-  );
-  const rawResistance = Math.max(
-    h1Swings?.lastSwingHigh ?? price,
-    h4Swings?.lastSwingHigh ?? price
-  );
+  const swingsSource = h4Candles.length >= 3 ? h4Candles : d1Candles;
+  const swings = swingsSource.length >= 3 ? extractSwings(swingsSource) : null;
 
   const supportZone =
-    struct1H.anchoredSupport !== null
-      ? (rawSupport + struct1H.anchoredSupport) / 2
-      : rawSupport;
+    struct1H.anchoredSupport ?? swings?.lastSwingLow ?? price;
   const resistanceZone =
-    struct1H.anchoredResistance !== null
-      ? (rawResistance + struct1H.anchoredResistance) / 2
-      : rawResistance;
-
-  const maxLimitDistance = atr1h * adaptive.maxLimitMult;
-  const distToSupport = price - supportZone;
-  const distToResistance = resistanceZone - price;
-
-  const supportValid = distToSupport > 0 && distToSupport <= maxLimitDistance;
-  const resistanceValid =
-    distToResistance > 0 && distToResistance <= maxLimitDistance;
-
-  let chosenSide = null;
-  if (!marketData.hasCandles) {
-    chosenSide = null;
-  } else if (supportValid && resistanceValid) {
-    const supCost = distToSupport / atr1h - struct1H.supportScore * 0.15;
-    const resCost = distToResistance / atr1h - struct1H.resistanceScore * 0.15;
-    chosenSide = supCost <= resCost ? "BUY" : "SELL";
-  } else if (supportValid) {
-    chosenSide = "BUY";
-  } else if (resistanceValid) {
-    chosenSide = "SELL";
-  }
-
-  let signal = "WAIT";
-  let orderType = "NONE";
-  let entry = null;
-  let sl = null;
-  let tp1 = null;
-  let tp2 = null;
-  let ruleReason = !marketData.hasCandles
-    ? "Data candle OHLC tidak tersedia (hanya quote fallback); WAIT demi keamanan."
-    : `Rejim ${vol.regime} (${vol.ratio.toFixed(
-        2
-      )}x): harga di luar batas limit ${adaptive.maxLimitMult}x ATR (S:${fmt(
-        supportZone,
-        decimals
-      )} | R:${fmt(resistanceZone, decimals)} | ATR:${fmt(atr1h, decimals)}).`;
-
-  if (chosenSide === "BUY") {
-    const candidateEntry = Number(
-      (supportZone + atr1h * adaptive.entryBuf).toFixed(decimals)
-    );
-    const candidateSl = Number(
-      (supportZone - atr1h * adaptive.slBuf).toFixed(decimals)
-    );
-    const risk = candidateEntry - candidateSl;
-
-    if (risk > 0) {
-      const structTp1 =
-        resistanceZone > candidateEntry + atr1h * 0.2
-          ? resistanceZone - atr1h * 0.1
-          : candidateEntry + atr1h * adaptive.tp1Mult;
-      const candidateTp1 = Number(
-        Math.max(candidateEntry + atr1h * 0.2, structTp1).toFixed(decimals)
-      );
-      const candidateTp2 = Number(
-        Math.max(
-          candidateTp1 + atr1h * 0.4,
-          candidateEntry + atr1h * adaptive.tp2Mult
-        ).toFixed(decimals)
-      );
-
-      if (
-        candidateSl < candidateEntry &&
-        candidateEntry < candidateTp1 &&
-        candidateTp1 < candidateTp2
-      ) {
-        signal = "BUY LIMIT";
-        orderType = "LIMIT";
-        entry = candidateEntry;
-        sl = candidateSl;
-        tp1 = candidateTp1;
-        tp2 = candidateTp2;
-        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
-          2
-        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): BUY LIMIT di support ${fmt(
-          supportZone,
-          decimals
-        )}.`;
-      }
-    }
-  } else if (chosenSide === "SELL") {
-    const candidateEntry = Number(
-      (resistanceZone - atr1h * adaptive.entryBuf).toFixed(decimals)
-    );
-    const candidateSl = Number(
-      (resistanceZone + atr1h * adaptive.slBuf).toFixed(decimals)
-    );
-    const risk = candidateSl - candidateEntry;
-
-    if (risk > 0) {
-      const structTp1 =
-        supportZone < candidateEntry - atr1h * 0.2
-          ? supportZone + atr1h * 0.1
-          : candidateEntry - atr1h * adaptive.tp1Mult;
-      const candidateTp1 = Number(
-        Math.min(candidateEntry - atr1h * 0.2, structTp1).toFixed(decimals)
-      );
-      const candidateTp2 = Number(
-        Math.min(
-          candidateTp1 - atr1h * 0.4,
-          candidateEntry - atr1h * adaptive.tp2Mult
-        ).toFixed(decimals)
-      );
-
-      if (
-        candidateTp2 < candidateTp1 &&
-        candidateTp1 < candidateEntry &&
-        candidateEntry < candidateSl
-      ) {
-        signal = "SELL LIMIT";
-        orderType = "LIMIT";
-        entry = candidateEntry;
-        sl = candidateSl;
-        tp1 = candidateTp1;
-        tp2 = candidateTp2;
-        ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
-          2
-        )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): SELL LIMIT di resistance ${fmt(
-          resistanceZone,
-          decimals
-        )}.`;
-      }
-    }
-  }
+    struct1H.anchoredResistance ?? swings?.lastSwingHigh ?? price;
 
   return {
     symbol,
@@ -934,18 +863,19 @@ function computeDeterministicDraft(symbol, category, marketData) {
     adaptiveParams: adaptive,
     struct1H,
     struct4H,
+    struct1D,
     price,
     supportZone,
     resistanceZone,
     atr1h,
-    signal,
-    orderType,
-    entry,
-    sl,
-    tp1,
-    tp2,
+    signal: "WAIT",
+    orderType: "NONE",
+    entry: null,
+    sl: null,
+    tp1: null,
+    tp2: null,
     rr: null,
-    ruleReason,
+    ruleReason: "Menunggu konfirmasi AI dari struktur 4M -> 1D -> 4H -> 1H.",
     source: "RULE",
     usedFallbackQuote: Boolean(marketData.usedFallbackQuote),
   };
@@ -1024,50 +954,64 @@ async function computeAiDraft(
   notes = ""
 ) {
   const label = LIST_LABELS[category] || "Utama";
-  const h1Candles = marketData.h1?.candles || [];
-  const h4Candles = marketData.h4?.candles || [];
   const price = marketData.referencePrice;
   const decimals = decimalsForSymbol(symbol, price);
-  const vol = computeVolatilityRegime(h1Candles, price);
-  const struct1H = analyzeAdaptiveCandleStructure(h1Candles, vol.atr, vol.regime);
-  const struct4H = analyzeAdaptiveCandleStructure(
-    h4Candles,
-    vol.atr * 1.8,
-    vol.regime
-  );
+  const baseDraft = computeDeterministicDraft(symbol, category, marketData);
 
-  const fallbackDraft = computeDeterministicDraft(symbol, category, marketData);
   if (!apiKey || !marketData.hasCandles) {
-    return { ...fallbackDraft, source: "RULE" };
+    return { ...baseDraft, source: "RULE" };
   }
 
-  const formatTail = (candles, n) =>
-    candles
-      .slice(-n)
-      .map(
-        (c) =>
-          `${c.datetime} O:${fmt(c.open, decimals)} H:${fmt(
-            c.high,
-            decimals
-          )} L:${fmt(c.low, decimals)} C:${fmt(c.close, decimals)}`
-      )
-      .join("\n");
+  const formatOhlcLine = (c) =>
+    `${c.datetime} O:${fmt(c.open, decimals)} H:${fmt(c.high, decimals)} L:${fmt(
+      c.low,
+      decimals
+    )} C:${fmt(c.close, decimals)}`;
+
+  const monthBlock = (marketData.monthlySummary || [])
+    .map(
+      (m) =>
+        `${m.month} (${m.bars}d) O:${fmt(m.open, decimals)} H:${fmt(
+          m.high,
+          decimals
+        )} L:${fmt(m.low, decimals)} C:${fmt(m.close, decimals)}`
+    )
+    .join("\n");
+
+  const d1Block = (marketData.d1?.candles || [])
+    .slice(-12)
+    .map(formatOhlcLine)
+    .join("\n");
+
+  const h4Block = (marketData.h4?.candles || [])
+    .slice(-12)
+    .map(formatOhlcLine)
+    .join("\n");
+
+  const h1Block = (marketData.h1?.candles || [])
+    .slice(-16)
+    .map(formatOhlcLine)
+    .join("\n");
 
   const prompt = [
-    "Tentukan rencana limit order dari data OHLC berikut. JANGAN gunakan atau hitung Risk-to-Reward (R:R).",
+    "Tentukan rencana limit order dari data OHLC jendela 4 bulan berikut (SEMUA urutan dari terlama ke terbaru). JANGAN hitung atau gunakan R:R.",
     "Kembalikan HANYA JSON valid dengan format:",
     '{"signal":"BUY LIMIT|SELL LIMIT|WAIT","entry":number|null,"sl":number|null,"tp1":number|null,"tp2":number|null,"reason":"string"}',
     "Aturan urutan: BUY LIMIT -> sl < entry < tp1 < tp2; SELL LIMIT -> tp2 < tp1 < entry < sl; WAIT -> semua level null.",
     `Symbol: ${symbol} | Harga terakhir: ${fmt(price, decimals)} | ATR 1H: ${fmt(
-      vol.atr,
+      baseDraft.atr1h,
       decimals
-    )} | Vol: ${vol.regime}`,
+    )} | Vol: ${baseDraft.volRegime}`,
     style ? `Gaya: ${style}` : "",
     notes ? `Catatan: ${notes}` : "",
-    "Candle 4H terakhir:",
-    formatTail(h4Candles, 6),
-    "Candle 1H terakhir:",
-    formatTail(h1Candles, 12),
+    "1. Ringkasan Bulanan (dari 1D, terlama -> terbaru):",
+    monthBlock || "(tidak ada)",
+    "2. Candle 1D (terlama -> terbaru):",
+    d1Block || "(tidak ada)",
+    "3. Candle 4H (terlama -> terbaru):",
+    h4Block || "(tidak ada)",
+    "4. Candle 1H (terlama -> terbaru):",
+    h1Block || "(tidak ada)",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1103,17 +1047,10 @@ async function computeAiDraft(
 
       if (checked) {
         return {
-          ...fallbackDraft,
+          ...baseDraft,
           symbol,
           category,
           categoryLabel: label,
-          decimals,
-          volRegime: vol.regime,
-          volRatio: Number(vol.ratio.toFixed(2)),
-          struct1H,
-          struct4H,
-          price,
-          atr1h: vol.atr,
           signal: checked.signal,
           orderType: checked.orderType,
           entry: checked.entry,
@@ -1130,7 +1067,12 @@ async function computeAiDraft(
     }
   }
 
-  return { ...fallbackDraft, rr: null, source: "RULE_FALLBACK" };
+  return {
+    ...baseDraft,
+    rr: null,
+    ruleReason: "AI gagal menghasilkan draft valid; status WAIT.",
+    source: "AI_FALLBACK",
+  };
 }
 
 function formatDeterministicBody(draft) {
@@ -1138,9 +1080,10 @@ function formatDeterministicBody(draft) {
   const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
   const s1 = draft.struct1H;
   const s4 = draft.struct4H;
+  const sD = draft.struct1D;
   const lines = [
-    "1. Bias / Struktur Pasar:",
-    `   • Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
+    "1. Bias / Struktur Pasar (4M -> 1D -> 4H -> 1H):",
+    `   • 1D: ${sD.structureState} | 4H: ${s4.structureState} | 1H: ${s1.structureState} (${s1.lastImpulse}) | WickNoise: ${s1.wickNoiseRatio}`,
     `   • Volatilitas: ${draft.volRegime} (${draft.volRatio}x) | S: ${fmt(
       draft.supportZone,
       d
@@ -1190,8 +1133,7 @@ function buildFallbackOhlcMarkdown(draft, style, notes) {
     notes ? `- **Catatan Trader:** ${notes}` : null,
     "",
     "## 2. Struktur Candle & Zona Kunci",
-    `- **1H:** ${draft.struct1H.structureState} (${draft.struct1H.lastImpulse}) | WickNoise: ${draft.struct1H.wickNoiseRatio}`,
-    `- **4H:** ${draft.struct4H.structureState}`,
+    `- **1D / 4H / 1H:** ${draft.struct1D.structureState} / ${draft.struct4H.structureState} / ${draft.struct1H.structureState} (${draft.struct1H.lastImpulse})`,
     `- **Support / Resistance:** ${fmt(draft.supportZone, d)} / ${fmt(draft.resistanceZone, d)} | **ATR 1H:** ${fmt(draft.atr1h, d)}`,
     "",
     "## 3. Rencana Limit Order",
@@ -1252,7 +1194,7 @@ async function buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) {
     `DRAFT TERKUNCI: Symbol=${draft.symbol} | Signal=${draft.signal} | OrderType=${draft.orderType} | Entry=${draft.entry ?? "-"} | SL=${draft.sl ?? "-"} | TP1=${draft.tp1 ?? "-"} | TP2=${draft.tp2 ?? "-"} | Regime=${draft.volRegime} (${draft.volRatio}x) | S=${fmt(draft.supportZone, d)} | R=${fmt(draft.resistanceZone, d)} | ATR=${fmt(draft.atr1h, d)}`,
     `Gaya: ${style}`,
     notes ? `Catatan: ${notes}` : "",
-    "8 Candle 1H Terakhir:",
+    "8 Candle 1H Terakhir (terlama -> terbaru):",
     h1Tail,
     "",
     "Gunakan heading: ## 1. Identifikasi OHLC & Mode, ## 2. Struktur Candle & Zona Kunci, ## 3. Rencana Limit Order, ## 4. Alasan & Risiko.",
