@@ -650,25 +650,31 @@ function computeIndependentDraft(symbol, category, marketData) {
 }
 
 function formatTfLine(tag, tf) {
-  const d = tf?.lastPrice && tf.lastPrice < 10 ? 5 : 2;
-  const base = `${tag}: *${tf.signal}* (${tf.struct?.bias || "NEUTRAL"}, ATR \`${fmt(tf.vol?.atr, d)}\`, Span \`${fmt(tf.maxMove?.maxSpan, d)}\`)`;
+  if (!tf) return `${tag}: WAIT`;
+  const d = tf.lastPrice && tf.lastPrice < 10 ? 5 : 2;
+  const base = `${tag}: ${tf.signal} (${tf.struct?.bias || "NEUTRAL"}, ATR ${fmt(tf.vol?.atr, d)}, Span ${fmt(tf.maxMove?.maxSpan, d)})`;
   if (tf.signal === "WAIT") return base;
-  return `${base} | E \`${fmt(tf.entry, d)}\` SL \`${fmt(tf.sl, d)}\` TP1 \`${fmt(tf.tp1, d)}\` TP2 \`${fmt(tf.tp2, d)}\``;
+  return `${base} | E ${fmt(tf.entry, d)} SL ${fmt(tf.sl, d)} TP1 ${fmt(tf.tp1, d)} TP2 ${fmt(tf.tp2, d)}`;
 }
 
-function formatSignalMessage(draft) {
+function formatSignalMessage(draft, plainOnly = false) {
   const d = draft.decimals;
+  const header = plainOnly
+    ? `${draft.symbol} (${draft.categoryLabel}) - ${draft.signal} [${draft.source}]`
+    : `*${draft.symbol}* (${draft.categoryLabel}) — *${draft.signal}* [${draft.source}]`;
+
   const lines = [
-    `*${draft.symbol}* (${draft.categoryLabel}) — *${draft.signal}* [${draft.source}]`,
-    `Primary TF: \`${String(draft.primaryTimeframe || "h1").toUpperCase()}\` | Ref: \`${fmt(draft.price, d)}\``,
-    formatTfLine("1D", draft.tfSignals.d1),
-    formatTfLine("4H", draft.tfSignals.h4),
-    formatTfLine("1H", draft.tfSignals.h1),
+    header,
+    `Primary TF: ${String(draft.primaryTimeframe || "h1").toUpperCase()} | Ref: ${fmt(draft.price, d)}`,
+    formatTfLine("1D", draft.tfSignals?.d1),
+    formatTfLine("4H", draft.tfSignals?.h4),
+    formatTfLine("1H", draft.tfSignals?.h1),
   ];
+
   if (draft.signal !== "WAIT") {
     lines.push(
-      `Entry: \`${fmt(draft.entry, d)}\` | SL: \`${fmt(draft.sl, d)}\``,
-      `TP1: \`${fmt(draft.tp1, d)}\` | TP2: \`${fmt(draft.tp2, d)}\``
+      `Entry: ${fmt(draft.entry, d)} | SL: ${fmt(draft.sl, d)}`,
+      `TP1: ${fmt(draft.tp1, d)} | TP2: ${fmt(draft.tp2, d)}`
     );
   }
   if (draft.validationReason && draft.validationReason !== "OK") {
@@ -677,38 +683,79 @@ function formatSignalMessage(draft) {
   return lines.join("\n");
 }
 
-async function sendTelegramMessage(token, chatId, text) {
-  if (!token || !chatId) return;
-  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+async function sendTelegramMessage(token, chatId, draft) {
+  if (!token || !chatId) {
+    return { ok: false, error: "TELEGRAM_BOT_TOKEN atau chatId kosong" };
+  }
+
+  const mdText = formatSignalMessage(draft, false);
+  const mdRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: "Markdown" }),
+    body: JSON.stringify({ chat_id: chatId, text: mdText, parse_mode: "Markdown" }),
   });
+  const mdData = await mdRes.json().catch(() => null);
+  if (mdRes.ok && mdData?.ok) return { ok: true, mode: "Markdown" };
+
+  const plainText = formatSignalMessage(draft, true);
+  const plainRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: plainText }),
+  });
+  const plainData = await plainRes.json().catch(() => null);
+  if (plainRes.ok && plainData?.ok) return { ok: true, mode: "plain" };
+
+  const errMsg = plainData?.description || mdData?.description || `HTTP ${plainRes.status}`;
+  console.error("Telegram sendMessage failed:", errMsg);
+  return { ok: false, error: errMsg };
+}
+
+function normalizeCommandText(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  return raw.replace(/^(\/cek)@[A-Za-z0-9_]+/i, "$1");
 }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    if (request.method === "GET" && url.pathname === "/health") {
+      return Response.json({
+        ok: true,
+        hasTelegramToken: Boolean(env.TELEGRAM_BOT_TOKEN),
+        hasTwelveDataKey: Boolean(env.TWELVEDATA_API_KEY),
+      });
+    }
+
     if (request.method === "POST" && url.pathname.startsWith("/telegram")) {
       const update = await request.json().catch(() => null);
-      const msg = update?.message;
+      const msg = update?.message || update?.edited_message;
       const chatId = msg?.chat?.id;
-      const text = String(msg?.text || "").trim();
+      const text = normalizeCommandText(msg?.text);
 
-      if (chatId && text.startsWith("/cek")) {
+      if (chatId && /^\/cek(\s|$)/i.test(text)) {
         const parts = text.split(/\s+/);
         const symbol = (parts[1] || "XAU/USD").toUpperCase();
         const category = (parts[2] || "commodity").toLowerCase();
         const useChunks = parts.includes("--chunks");
         const mode = normalizeMode(parts.includes("--max") ? "max" : "rule");
 
-        const marketData = await fetchCascadeBarConfig(symbol, env.TWELVEDATA_API_KEY, ctx, {
-          mode,
-          useChunks,
-        });
-        const draft = computeIndependentDraft(symbol, category, marketData);
-        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, formatSignalMessage(draft));
+        try {
+          const marketData = await fetchCascadeBarConfig(symbol, env.TWELVEDATA_API_KEY, ctx, {
+            mode,
+            useChunks,
+          });
+          const draft = computeIndependentDraft(symbol, category, marketData);
+          const sent = await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, draft);
+          if (!sent.ok) {
+            return Response.json({ ok: false, telegramError: sent.error }, { status: 200 });
+          }
+        } catch (err) {
+          console.error("Telegram /cek error:", err);
+          return Response.json({ ok: false, error: err?.message || "Internal error" }, { status: 200 });
+        }
       }
       return new Response("OK", { status: 200 });
     }
@@ -736,7 +783,7 @@ export default {
       },
       validationReason: draft.validationReason,
       draft,
-      message: formatSignalMessage(draft),
+      message: formatSignalMessage(draft, true),
     });
   },
 };
