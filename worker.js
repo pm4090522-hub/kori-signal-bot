@@ -240,7 +240,15 @@ async function handleWebAnalyze(request, env, ctx) {
     );
   }
 
-  const draft = computeDeterministicDraft(symbol, category, marketData);
+  const draft = await computeAiDraft(
+    symbol,
+    category,
+    marketData,
+    env.GEMINI_API_KEY,
+    env,
+    style,
+    notes
+  );
   const markdown = await buildOhlcTerminalMarkdown(
     draft,
     marketData,
@@ -289,12 +297,18 @@ async function evaluateSymbolSignal(symbol, env, ctx, explicitCat = null) {
   );
 
   if (!marketData.hasValidData) {
-    return `📊 ${symbol} (Adaptive S/R) | Data pasar tidak tersedia (${
+    return `📊 ${symbol} (AI OHLC) | Data pasar tidak tersedia (${
       marketData.error || "cek simbol/API key TwelveData"
     }). Signal tidak diterbitkan.`;
   }
 
-  const draft = computeDeterministicDraft(symbol, cat, marketData);
+  const draft = await computeAiDraft(
+    symbol,
+    cat,
+    marketData,
+    env.GEMINI_API_KEY,
+    env
+  );
   return buildHybridSignalMessage(draft, marketData, env.GEMINI_API_KEY, env);
 }
 
@@ -516,10 +530,10 @@ function getAdaptiveParams(category, regime, ratio) {
   const asset = getAssetProfile(category);
   const base =
     regime === "LOW"
-      ? { limitMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3, minRR: 1.2 }
+      ? { limitMult: 1.9, slBuf: 0.45, tp1Mult: 1.4, tp2Mult: 2.3 }
       : regime === "HIGH"
-        ? { limitMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1, minRR: 1.35 }
-        : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65, minRR: 1.25 };
+        ? { limitMult: 3.3, slBuf: 0.75, tp1Mult: 1.85, tp2Mult: 3.1 }
+        : { limitMult: 2.6, slBuf: 0.55, tp1Mult: 1.6, tp2Mult: 2.65 };
 
   const ratioClamp = Math.min(1.4, Math.max(0.75, ratio || 1));
   const slBuf = Number(
@@ -536,7 +550,6 @@ function getAdaptiveParams(category, regime, ratio) {
     slBuf,
     tp1Mult,
     tp2Mult,
-    minRR: base.minRR,
   };
 }
 
@@ -814,7 +827,6 @@ function computeDeterministicDraft(symbol, category, marketData) {
   let sl = null;
   let tp1 = null;
   let tp2 = null;
-  let rr = null;
   let ruleReason = !marketData.hasCandles
     ? "Data candle OHLC tidak tersedia (hanya quote fallback); WAIT demi keamanan."
     : `Rejim ${vol.regime} (${vol.ratio.toFixed(
@@ -835,27 +847,23 @@ function computeDeterministicDraft(symbol, category, marketData) {
 
     if (risk > 0) {
       const structTp1 =
-        resistanceZone > candidateEntry + risk * adaptive.minRR
+        resistanceZone > candidateEntry + atr1h * 0.2
           ? resistanceZone - atr1h * 0.1
-          : candidateEntry + risk * adaptive.tp1Mult;
+          : candidateEntry + atr1h * adaptive.tp1Mult;
       const candidateTp1 = Number(
-        Math.max(candidateEntry + risk * adaptive.minRR, structTp1).toFixed(
-          decimals
-        )
+        Math.max(candidateEntry + atr1h * 0.2, structTp1).toFixed(decimals)
       );
       const candidateTp2 = Number(
         Math.max(
-          candidateTp1 + risk * 0.65,
-          candidateEntry + risk * adaptive.tp2Mult
+          candidateTp1 + atr1h * 0.4,
+          candidateEntry + atr1h * adaptive.tp2Mult
         ).toFixed(decimals)
       );
-      const calcRr = (candidateTp1 - candidateEntry) / risk;
 
       if (
         candidateSl < candidateEntry &&
         candidateEntry < candidateTp1 &&
-        candidateTp1 < candidateTp2 &&
-        calcRr >= adaptive.minRR
+        candidateTp1 < candidateTp2
       ) {
         signal = "BUY LIMIT";
         orderType = "LIMIT";
@@ -863,15 +871,12 @@ function computeDeterministicDraft(symbol, category, marketData) {
         sl = candidateSl;
         tp1 = candidateTp1;
         tp2 = candidateTp2;
-        rr = Number(calcRr.toFixed(2));
         ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
           2
         )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): BUY LIMIT di support ${fmt(
           supportZone,
           decimals
         )}.`;
-      } else {
-        ruleReason = `BUY LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`;
       }
     }
   } else if (chosenSide === "SELL") {
@@ -885,27 +890,23 @@ function computeDeterministicDraft(symbol, category, marketData) {
 
     if (risk > 0) {
       const structTp1 =
-        supportZone < candidateEntry - risk * adaptive.minRR
+        supportZone < candidateEntry - atr1h * 0.2
           ? supportZone + atr1h * 0.1
-          : candidateEntry - risk * adaptive.tp1Mult;
+          : candidateEntry - atr1h * adaptive.tp1Mult;
       const candidateTp1 = Number(
-        Math.min(candidateEntry - risk * adaptive.minRR, structTp1).toFixed(
-          decimals
-        )
+        Math.min(candidateEntry - atr1h * 0.2, structTp1).toFixed(decimals)
       );
       const candidateTp2 = Number(
         Math.min(
-          candidateTp1 - risk * 0.65,
-          candidateEntry - risk * adaptive.tp2Mult
+          candidateTp1 - atr1h * 0.4,
+          candidateEntry - atr1h * adaptive.tp2Mult
         ).toFixed(decimals)
       );
-      const calcRr = (candidateEntry - candidateTp1) / risk;
 
       if (
         candidateTp2 < candidateTp1 &&
         candidateTp1 < candidateEntry &&
-        candidateEntry < candidateSl &&
-        calcRr >= adaptive.minRR
+        candidateEntry < candidateSl
       ) {
         signal = "SELL LIMIT";
         orderType = "LIMIT";
@@ -913,15 +914,12 @@ function computeDeterministicDraft(symbol, category, marketData) {
         sl = candidateSl;
         tp1 = candidateTp1;
         tp2 = candidateTp2;
-        rr = Number(calcRr.toFixed(2));
         ruleReason = `Adaptive ${vol.regime} (${vol.ratio.toFixed(
           2
         )}x, ${struct1H.structureState}, wickNoise ${struct1H.wickNoiseRatio}): SELL LIMIT di resistance ${fmt(
           resistanceZone,
           decimals
         )}.`;
-      } else {
-        ruleReason = `SELL LIMIT gagal lolos validasi urutan level atau R:R >= ${adaptive.minRR}.`;
       }
     }
   }
@@ -946,10 +944,193 @@ function computeDeterministicDraft(symbol, category, marketData) {
     sl,
     tp1,
     tp2,
-    rr,
+    rr: null,
     ruleReason,
+    source: "RULE",
     usedFallbackQuote: Boolean(marketData.usedFallbackQuote),
   };
+}
+
+function validateAiDraftNoRR(draft, decimals) {
+  if (!draft || typeof draft !== "object") return null;
+
+  const signal = String(draft.signal || "WAIT").toUpperCase();
+  const round = (n) =>
+    typeof n === "number" && Number.isFinite(n)
+      ? Number(n.toFixed(decimals))
+      : null;
+
+  if (signal === "WAIT") {
+    return {
+      signal: "WAIT",
+      orderType: "NONE",
+      entry: null,
+      sl: null,
+      tp1: null,
+      tp2: null,
+      reason: String(
+        draft.reason || "Struktur belum jelas, tunggu retest."
+      ).slice(0, 240),
+    };
+  }
+
+  const entry = round(Number(draft.entry));
+  const sl = round(Number(draft.sl));
+  const tp1 = round(Number(draft.tp1));
+  const tp2 = round(Number(draft.tp2));
+
+  if ([entry, sl, tp1, tp2].some((v) => v === null)) return null;
+
+  if (signal === "BUY LIMIT") {
+    if (!(sl < entry && entry < tp1 && tp1 < tp2)) return null;
+    return {
+      signal: "BUY LIMIT",
+      orderType: "LIMIT",
+      entry,
+      sl,
+      tp1,
+      tp2,
+      reason: String(
+        draft.reason || "BUY LIMIT dari pembacaan OHLC AI."
+      ).slice(0, 240),
+    };
+  }
+
+  if (signal === "SELL LIMIT") {
+    if (!(tp2 < tp1 && tp1 < entry && entry < sl)) return null;
+    return {
+      signal: "SELL LIMIT",
+      orderType: "LIMIT",
+      entry,
+      sl,
+      tp1,
+      tp2,
+      reason: String(
+        draft.reason || "SELL LIMIT dari pembacaan OHLC AI."
+      ).slice(0, 240),
+    };
+  }
+
+  return null;
+}
+
+async function computeAiDraft(
+  symbol,
+  category,
+  marketData,
+  apiKey,
+  env = {},
+  style = "",
+  notes = ""
+) {
+  const label = LIST_LABELS[category] || "Utama";
+  const h1Candles = marketData.h1?.candles || [];
+  const h4Candles = marketData.h4?.candles || [];
+  const price = marketData.referencePrice;
+  const decimals = decimalsForSymbol(symbol, price);
+  const vol = computeVolatilityRegime(h1Candles, price);
+  const struct1H = analyzeAdaptiveCandleStructure(h1Candles, vol.atr, vol.regime);
+  const struct4H = analyzeAdaptiveCandleStructure(
+    h4Candles,
+    vol.atr * 1.8,
+    vol.regime
+  );
+
+  const fallbackDraft = computeDeterministicDraft(symbol, category, marketData);
+  if (!apiKey || !marketData.hasCandles) {
+    return { ...fallbackDraft, source: "RULE" };
+  }
+
+  const formatTail = (candles, n) =>
+    candles
+      .slice(-n)
+      .map(
+        (c) =>
+          `${c.datetime} O:${fmt(c.open, decimals)} H:${fmt(
+            c.high,
+            decimals
+          )} L:${fmt(c.low, decimals)} C:${fmt(c.close, decimals)}`
+      )
+      .join("\n");
+
+  const prompt = [
+    "Tentukan rencana limit order dari data OHLC berikut. JANGAN gunakan atau hitung Risk-to-Reward (R:R).",
+    "Kembalikan HANYA JSON valid dengan format:",
+    '{"signal":"BUY LIMIT|SELL LIMIT|WAIT","entry":number|null,"sl":number|null,"tp1":number|null,"tp2":number|null,"reason":"string"}',
+    "Aturan urutan: BUY LIMIT -> sl < entry < tp1 < tp2; SELL LIMIT -> tp2 < tp1 < entry < sl; WAIT -> semua level null.",
+    `Symbol: ${symbol} | Harga terakhir: ${fmt(price, decimals)} | ATR 1H: ${fmt(
+      vol.atr,
+      decimals
+    )} | Vol: ${vol.regime}`,
+    style ? `Gaya: ${style}` : "",
+    notes ? `Catatan: ${notes}` : "",
+    "Candle 4H terakhir:",
+    formatTail(h4Candles, 6),
+    "Candle 1H terakhir:",
+    formatTail(h1Candles, 12),
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const models = env.GEMINI_MODEL
+    ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
+    : GEMINI_MODELS;
+
+  for (const model of models) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.2,
+              responseMimeType: "application/json",
+            },
+          }),
+        }
+      );
+      if (!res.ok) continue;
+
+      const json = await res.json();
+      const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const parsed = JSON.parse(raw);
+      const checked = validateAiDraftNoRR(parsed, decimals);
+
+      if (checked) {
+        return {
+          ...fallbackDraft,
+          symbol,
+          category,
+          categoryLabel: label,
+          decimals,
+          volRegime: vol.regime,
+          volRatio: Number(vol.ratio.toFixed(2)),
+          struct1H,
+          struct4H,
+          price,
+          atr1h: vol.atr,
+          signal: checked.signal,
+          orderType: checked.orderType,
+          entry: checked.entry,
+          sl: checked.sl,
+          tp1: checked.tp1,
+          tp2: checked.tp2,
+          rr: null,
+          ruleReason: checked.reason,
+          source: `AI (${model})`,
+        };
+      }
+    } catch {
+      // lanjut ke model berikutnya atau fallback
+    }
+  }
+
+  return { ...fallbackDraft, rr: null, source: "RULE_FALLBACK" };
 }
 
 function formatDeterministicBody(draft) {
@@ -965,8 +1146,8 @@ function formatDeterministicBody(draft) {
       d
     )} | R: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
     "2. Sinyal:",
-    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
-    "3. Titik Entry, SL, dan TP (Adaptive S/R):",
+    `   • ${draft.signal} | Order Type: ${orderLabel}`,
+    "3. Titik Entry, SL, dan TP:",
   ];
 
   if (draft.signal === "WAIT") {
@@ -975,18 +1156,10 @@ function formatDeterministicBody(draft) {
     lines.push("   • TP1: -");
     lines.push("   • TP2: -");
   } else {
-    lines.push(
-      `   • Entry (${draft.signal}): ${fmt(draft.entry, d)} (buf ${draft.adaptiveParams.entryBuf}x ATR)`
-    );
-    lines.push(
-      `   • Stop Loss (SL): ${fmt(draft.sl, d)} (adaptif ${draft.adaptiveParams.slBuf}x ATR)`
-    );
-    lines.push(
-      `   • TP1: ${fmt(draft.tp1, d)} (adaptif ${draft.adaptiveParams.tp1Mult}x)`
-    );
-    lines.push(
-      `   • TP2: ${fmt(draft.tp2, d)} (adaptif ${draft.adaptiveParams.tp2Mult}x | R:R ~${draft.rr})`
-    );
+    lines.push(`   • Entry (${draft.signal}): ${fmt(draft.entry, d)}`);
+    lines.push(`   • Stop Loss (SL): ${fmt(draft.sl, d)}`);
+    lines.push(`   • TP1: ${fmt(draft.tp1, d)}`);
+    lines.push(`   • TP2: ${fmt(draft.tp2, d)}`);
   }
 
   lines.push("4. Alasan Singkat:");
@@ -999,132 +1172,10 @@ function formatDeterministicBody(draft) {
   return lines.join("\n");
 }
 
-function validateNarrationAgainstDraft(aiText, draft) {
-  if (!aiText) return false;
-  const upper = aiText.toUpperCase();
-
-  if (draft.signal === "BUY LIMIT") {
-    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
-  } else if (draft.signal === "SELL LIMIT") {
-    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
-  } else {
-    if (
-      !upper.includes("WAIT") ||
-      upper.includes("BUY LIMIT") ||
-      upper.includes("SELL LIMIT")
-    ) {
-      return false;
-    }
-  }
-
-  if (draft.signal !== "WAIT") {
-    const d = draft.decimals;
-    for (const numStr of [
-      fmt(draft.entry, d),
-      fmt(draft.sl, d),
-      fmt(draft.tp1, d),
-      fmt(draft.tp2, d),
-    ]) {
-      if (!aiText.includes(numStr)) return false;
-    }
-  }
-
-  return (
-    aiText.includes("1. Bias") &&
-    aiText.includes("2. Sinyal") &&
-    aiText.includes("3. Titik Entry") &&
-    aiText.includes("4. Alasan Singkat")
-  );
-}
-
-async function buildHybridSignalMessage(draft, marketData, apiKey, env = {}) {
-  const deterministicBody = formatDeterministicBody(draft);
-  const baseHeader = `📊 ${draft.symbol} | Adaptive ${draft.volRegime} | Risk 1.0%`;
-
-  if (!apiKey) {
-    return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
-  }
-
-  const modelList = env.GEMINI_MODEL
-    ? [env.GEMINI_MODEL, ...GEMINI_MODELS.filter((m) => m !== env.GEMINI_MODEL)]
-    : GEMINI_MODELS;
-
-  const d = draft.decimals;
-  const orderLabel = draft.orderType === "LIMIT" ? "LIMIT" : "WAIT";
-  const s1 = draft.struct1H;
-  const s4 = draft.struct4H;
-  const prompt = [
-    "Tugasmu HANYA menulis narasi singkat untuk draft limit order adaptif-deterministik berikut. DILARANG mengubah Sinyal, Order Type, Entry, SL, TP1, TP2, atau membuat sinyal baru.",
-    "Mulai langsung dari '1. Bias / Struktur Pasar:'. Jangan tulis header 📊 atau kata 'Model:'.",
-    "",
-    "DRAFT TERKUNCI (READ-ONLY):",
-    `Symbol: ${draft.symbol}`,
-    `Struktur: 1H ${s1.structureState} (${s1.lastImpulse}) | 4H ${s4.structureState} | WickNoise: ${s1.wickNoiseRatio}`,
-    `Rejim Volatilitas: ${draft.volRegime} (${draft.volRatio}x)`,
-    `Harga terakhir: ${fmt(draft.price, d)}`,
-    `Support: ${fmt(draft.supportZone, d)} | Resistance: ${fmt(draft.resistanceZone, d)} | ATR 1H: ${fmt(draft.atr1h, d)}`,
-    `Sinyal: ${draft.signal}`,
-    `Order Type: ${orderLabel}`,
-    `Entry: ${draft.signal === "WAIT" ? "-" : fmt(draft.entry, d)}`,
-    `SL: ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
-    `TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
-    `TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
-    `Alasan dasar: ${draft.ruleReason}`,
-    "",
-    "FORMAT KELUARAN:",
-    "1. Bias / Struktur Pasar:",
-    "   • ...",
-    "2. Sinyal:",
-    `   • ${draft.signal} | Order Type: ${orderLabel} (Risiko per trade: 1.0%)`,
-    "3. Titik Entry, SL, dan TP (Adaptive S/R):",
-    `   • Entry (${draft.signal === "WAIT" ? "WAIT" : draft.signal}): ${
-      draft.signal === "WAIT" ? "Tunggu retest zona S/R" : fmt(draft.entry, d)
-    }`,
-    `   • Stop Loss (SL): ${draft.signal === "WAIT" ? "-" : fmt(draft.sl, d)}`,
-    `   • TP1: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp1, d)}`,
-    `   • TP2: ${draft.signal === "WAIT" ? "-" : fmt(draft.tp2, d)}`,
-    "4. Alasan Singkat:",
-    "   • ...",
-  ].join("\n");
-
-  for (const model of modelList) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.1, topP: 0.8 },
-        }),
-      });
-
-      if (!res.ok) {
-        if (res.status !== 404) break;
-        continue;
-      }
-
-      const json = await res.json();
-      const rawText =
-        json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-      const cleanBody = rawText
-        .replace(/^📊[^\n]*\n*/i, "")
-        .replace(/\*\*/g, "")
-        .replace(/^\s*\*\s+/gm, "• ")
-        .trim();
-
-      if (validateNarrationAgainstDraft(cleanBody, draft)) {
-        return `${baseHeader} | Source: RULE+AI (${model})\n\n${cleanBody}`;
-      }
-    } catch {
-      // lanjut fallback model atau RULE
-    }
-  }
-
-  return `${baseHeader} | Source: RULE\n\n${deterministicBody}`;
+function buildHybridSignalMessage(draft) {
+  const body = formatDeterministicBody(draft);
+  const src = draft.source || "RULE";
+  return `📊 ${draft.symbol} | ${draft.volRegime} | Source: ${src}\n\n${body}`;
 }
 
 function buildFallbackOhlcMarkdown(draft, style, notes) {
@@ -1134,6 +1185,7 @@ function buildFallbackOhlcMarkdown(draft, style, notes) {
     "## 1. Identifikasi OHLC & Mode",
     `- **Pair:** ${draft.symbol} (${draft.categoryLabel})`,
     `- **Mode / Gaya:** ${style}`,
+    `- **Sumber:** ${draft.source || "RULE"}`,
     `- **Harga Terakhir:** ${fmt(draft.price, d)} | **Rejim Volatilitas:** ${draft.volRegime} (${draft.volRatio}x)`,
     notes ? `- **Catatan Trader:** ${notes}` : null,
     "",
@@ -1142,18 +1194,39 @@ function buildFallbackOhlcMarkdown(draft, style, notes) {
     `- **4H:** ${draft.struct4H.structureState}`,
     `- **Support / Resistance:** ${fmt(draft.supportZone, d)} / ${fmt(draft.resistanceZone, d)} | **ATR 1H:** ${fmt(draft.atr1h, d)}`,
     "",
-    "## 3. Rencana Limit Order (Deterministik)",
+    "## 3. Rencana Limit Order",
     `- **Sinyal:** ${draft.signal} (${draft.orderType})`,
     `- **Entry:** ${isWait ? "Tunggu retest zona S/R" : fmt(draft.entry, d)}`,
     `- **Stop Loss (SL):** ${isWait ? "-" : fmt(draft.sl, d)}`,
     `- **TP1:** ${isWait ? "-" : fmt(draft.tp1, d)}`,
-    `- **TP2:** ${isWait ? "-" : fmt(draft.tp2, d)} (R:R ~${draft.rr ?? "-"})`,
+    `- **TP2:** ${isWait ? "-" : fmt(draft.tp2, d)}`,
     "",
     "## 4. Alasan & Risiko",
     `- ${draft.ruleReason}`,
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+function validateOhlcMarkdown(text, draft) {
+  if (!text) return false;
+  const upper = text.toUpperCase();
+
+  if (draft.signal === "BUY LIMIT") {
+    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
+  } else if (draft.signal === "SELL LIMIT") {
+    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
+  } else if (!upper.includes("WAIT")) {
+    return false;
+  }
+
+  if (draft.signal !== "WAIT") {
+    const d = draft.decimals;
+    for (const val of [draft.entry, draft.sl, draft.tp1, draft.tp2]) {
+      if (!text.includes(fmt(val, d))) return false;
+    }
+  }
+  return true;
 }
 
 async function buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) {
@@ -1165,15 +1238,18 @@ async function buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) {
     .slice(-8)
     .map(
       (c) =>
-        `${c.datetime} O:${fmt(c.open, d)} H:${fmt(c.high, d)} L:${fmt(c.low, d)} C:${fmt(c.close, d)}`
+        `${c.datetime} O:${fmt(c.open, d)} H:${fmt(c.high, d)} L:${fmt(
+          c.low,
+          d
+        )} C:${fmt(c.close, d)}`
     )
     .join("\n");
 
   const prompt = [
-    "Susun laporan analisa teknikal OHLC dalam Bahasa Indonesia menggunakan Markdown rapi (tanpa mengarang angka baru).",
+    "Susun laporan analisa teknikal OHLC dalam Bahasa Indonesia menggunakan Markdown rapi (tanpa mengarang angka baru dan TANPA menyebut R:R).",
     "Wajib pertahankan Sinyal, Entry, SL, TP1, dan TP2 sesuai DRAFT TERKUNCI.",
     "",
-    `DRAFT TERKUNCI: Symbol=${draft.symbol} | Signal=${draft.signal} | OrderType=${draft.orderType} | Entry=${draft.entry ?? "-"} | SL=${draft.sl ?? "-"} | TP1=${draft.tp1 ?? "-"} | TP2=${draft.tp2 ?? "-"} | RR=${draft.rr ?? "-"} | Regime=${draft.volRegime} (${draft.volRatio}x) | S=${fmt(draft.supportZone, d)} | R=${fmt(draft.resistanceZone, d)} | ATR=${fmt(draft.atr1h, d)}`,
+    `DRAFT TERKUNCI: Symbol=${draft.symbol} | Signal=${draft.signal} | OrderType=${draft.orderType} | Entry=${draft.entry ?? "-"} | SL=${draft.sl ?? "-"} | TP1=${draft.tp1 ?? "-"} | TP2=${draft.tp2 ?? "-"} | Regime=${draft.volRegime} (${draft.volRatio}x) | S=${fmt(draft.supportZone, d)} | R=${fmt(draft.resistanceZone, d)} | ATR=${fmt(draft.atr1h, d)}`,
     `Gaya: ${style}`,
     notes ? `Catatan: ${notes}` : "",
     "8 Candle 1H Terakhir:",
@@ -1213,27 +1289,6 @@ async function buildOhlcTerminalMarkdown(draft, marketData, style, notes, env) {
   }
 
   return fallbackMd;
-}
-
-function validateOhlcMarkdown(text, draft) {
-  if (!text) return false;
-  const upper = text.toUpperCase();
-
-  if (draft.signal === "BUY LIMIT") {
-    if (!upper.includes("BUY LIMIT") || upper.includes("SELL LIMIT")) return false;
-  } else if (draft.signal === "SELL LIMIT") {
-    if (!upper.includes("SELL LIMIT") || upper.includes("BUY LIMIT")) return false;
-  } else if (!upper.includes("WAIT")) {
-    return false;
-  }
-
-  if (draft.signal !== "WAIT") {
-    const d = draft.decimals;
-    for (const val of [draft.entry, draft.sl, draft.tp1, draft.tp2]) {
-      if (!text.includes(fmt(val, d))) return false;
-    }
-  }
-  return true;
 }
 
 async function sendTelegram(token, chatId, text, replyMarkup = null) {
